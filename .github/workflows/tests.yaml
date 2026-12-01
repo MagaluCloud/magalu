@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write # o step "Comment test results on PR" comenta com o GITHUB_TOKEN
 
 jobs:
   test:
@@ -69,11 +70,11 @@ jobs:
 
       - name: Comment test results on PR
         if: github.event_name == 'pull_request'
+        continue-on-error: true # falhar ao comentar não deve derrubar o job
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         env:
           TESTS_OUTCOME: ${{ steps.mgccli-tests.outcome }}
         with:
-          github-token: ${{ secrets.GH_PAT2 }}
           script: |
             const fs = require('fs');
             const path = require('path');
