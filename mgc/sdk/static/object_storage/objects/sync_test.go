@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	sy "sync"
 	"testing"
 	"time"
 
@@ -17,7 +20,7 @@ import (
 	"github.com/MagaluCloud/magalu/mgc/core/config"
 	corehttp "github.com/MagaluCloud/magalu/mgc/core/http"
 	"github.com/MagaluCloud/magalu/mgc/core/profile_manager"
-	"github.com/MagaluCloud/magalu/mgc/core/schema"
+	schema "github.com/MagaluCloud/magalu/mgc/core/schema"
 	"github.com/MagaluCloud/magalu/mgc/sdk/static/object_storage/common"
 )
 
@@ -25,76 +28,186 @@ type syncTestTransport func(*http.Request) (*http.Response, error)
 
 func (f syncTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestSyncDeletePreservesLocalObjectsAtPrefix(t *testing.T) {
-	dir := t.TempDir()
-	for _, name := range []string{"a.txt", "c.txt"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("text"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+type syncTestStore struct {
+	mu           sy.Mutex
+	objects      map[string]string
+	lists, heads int
+	puts         int
+	deleted      []string
+}
 
-	remote := map[string]string{"prefix/a.txt": "text", "prefix/b.txt": "text", "prefix/c.txt": "text"}
-	transport := syncTestTransport(func(r *http.Request) (*http.Response, error) {
-		w := httptest.NewRecorder()
-		w.Header().Set("Content-Type", "application/xml")
-		switch r.Method {
-		case http.MethodGet:
-			fmt.Fprint(w, "<ListBucketResult><IsTruncated>false</IsTruncated>")
-			for k, contents := range remote {
-				if strings.HasPrefix(k, r.URL.Query().Get("prefix")) {
-					fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size></Contents>", k, len(contents))
-				}
+func (s *syncTestStore) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/xml")
+	key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+	switch r.Method {
+	case http.MethodGet:
+		s.lists++
+		q := r.URL.Query()
+		keys := []string{}
+		for k := range s.objects {
+			if strings.HasPrefix(k, q.Get("prefix")) {
+				keys = append(keys, k)
 			}
-			fmt.Fprint(w, "</ListBucketResult>")
-		case http.MethodHead:
-			key := strings.TrimPrefix(r.URL.Path, "/bucket/")
-			contents, ok := remote[key]
-			if !ok {
-				w.WriteHeader(http.StatusNotFound)
-				break
-			}
-			w.Header().Set("Content-Length", strconv.Itoa(len(contents)))
-			w.Header().Set("Last-Modified", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
-		case http.MethodPost:
-			if !r.URL.Query().Has("delete") {
-				return nil, fmt.Errorf("unexpected POST: %s", r.URL)
-			}
-			var request struct {
-				Objects []struct {
-					Key string `xml:"Key"`
-				} `xml:"Object"`
-			}
-			if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
-				return nil, err
-			}
-			fmt.Fprint(w, "<DeleteResult>")
-			for _, object := range request.Objects {
-				delete(remote, object.Key)
-				fmt.Fprintf(w, "<Deleted><Key>%s</Key></Deleted>", object.Key)
-			}
-			fmt.Fprint(w, "</DeleteResult>")
-		default:
-			return nil, fmt.Errorf("unexpected request: %s %s", r.Method, r.URL)
 		}
-		return w.Result(), nil
+		sort.Strings(keys)
+		start, _ := strconv.Atoi(q.Get("continuation-token"))
+		limit, _ := strconv.Atoi(q.Get("max-keys"))
+		end := min(start+limit, len(keys))
+		fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated><NextContinuationToken>%d</NextContinuationToken>", end < len(keys), end)
+		for _, k := range keys[start:end] {
+			fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size></Contents>", k, len(s.objects[k]))
+		}
+		fmt.Fprint(w, "</ListBucketResult>")
+	case http.MethodHead:
+		s.heads++
+		value, ok := s.objects[key]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(value)))
+		w.Header().Set("Last-Modified", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
+	case http.MethodPut:
+		body, _ := io.ReadAll(r.Body)
+		s.objects[key] = string(body)
+		s.puts++
+	case http.MethodPost:
+		if !r.URL.Query().Has("delete") {
+			http.Error(w, "missing delete query", 400)
+			return
+		}
+		var request struct {
+			Objects []struct {
+				Key string `xml:"Key"`
+			} `xml:"Object"`
+		}
+		if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		fmt.Fprint(w, "<DeleteResult>")
+		for _, object := range request.Objects {
+			s.deleted = append(s.deleted, object.Key)
+			delete(s.objects, object.Key)
+			fmt.Fprintf(w, "<Deleted><Key>%s</Key></Deleted>", object.Key)
+		}
+		fmt.Fprint(w, "</DeleteResult>")
+	default:
+		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}
+}
+
+func syncTestContext(t *testing.T, store *syncTestStore) (context.Context, common.Config) {
+	t.Helper()
+	transport := syncTestTransport(func(r *http.Request) (*http.Response, error) {
+		recorder := httptest.NewRecorder()
+		store.serve(recorder, r)
+		return recorder.Result(), nil
 	})
-	client := corehttp.NewClient(transport)
+	client := corehttp.NewClient(corehttp.NewDefaultClientLogger(transport))
 	pm, _ := profile_manager.NewInMemoryProfileManager()
 	conf := config.New(pm)
 	conf.AddTempKeyPair("apikey", "test-key", "test-secret")
-	ctx := auth.NewContext(context.Background(), auth.New(nil, &client.Client, pm, conf))
+	a := auth.New(nil, &client.Client, pm, conf)
+	ctx := auth.NewContext(context.Background(), a)
 	ctx = corehttp.NewClientContext(ctx, client)
-	cfg := common.Config{Workers: 1, ChunkSize: 8, Region: "br-se1", NetworkConfig: config.NetworkConfig{ServerUrl: "http://test.invalid"}}
+	return ctx, common.Config{Workers: 2, ChunkSize: 8, Region: "br-se1", NetworkConfig: config.NetworkConfig{ServerUrl: "http://test.invalid"}}
+}
 
-	result, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "s3://bucket/prefix/", BatchSize: 1000, Delete: true}, cfg)
-	if err != nil {
-		t.Fatal(err)
+func TestSyncPreservesLocalObjects(t *testing.T) {
+	for _, destination := range []string{"bucket", "bucket/", "bucket/prefix", "bucket/prefix/", "s3://bucket/prefix/"} {
+		for _, relative := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/relative=%t", destination, relative), func(t *testing.T) {
+				dir := t.TempDir()
+				if err := os.Mkdir(filepath.Join(dir, "a"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				prefix := ""
+				if strings.Contains(destination, "prefix") {
+					prefix = "prefix/"
+				}
+				store := &syncTestStore{objects: map[string]string{}}
+				for _, name := range []string{"a.txt", "b.txt", "a/c.txt"} {
+					store.objects[prefix+name] = "text"
+					if name != "b.txt" {
+						if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte("text"), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				local := dir + string(os.PathSeparator)
+				if relative {
+					wd, err := os.Getwd()
+					if err != nil {
+						t.Fatal(err)
+					}
+					local, err = filepath.Rel(wd, dir)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				ctx, cfg := syncTestContext(t, store)
+				value, err := sync(ctx, syncParams{Local: schema.URI(local), Bucket: schema.URI(destination), BatchSize: 1000, Delete: true}, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result := value.(syncResult)
+				if result.FilesDeleted != 1 || result.DeletedFiles != "/"+prefix+"b.txt" || len(store.objects) != 2 {
+					t.Fatalf("unexpected result: %+v, objects=%v", result, store.objects)
+				}
+				if result.FilesUploaded != 0 || len(store.deleted) != 1 || store.deleted[0] != prefix+"b.txt" {
+					t.Fatalf("unexpected result: %+v, deletions=%v", result, store.deleted)
+				}
+			})
+		}
 	}
-	synced := result.(syncResult)
-	if synced.FilesDeleted != 1 || synced.DeletedFiles != "/prefix/b.txt" || synced.FilesUploaded != 0 {
-		t.Fatalf("wanted only b.txt deleted, got %+v", synced)
+}
+
+func TestSyncRepeatedInvocations(t *testing.T) {
+	dir := t.TempDir()
+	for _, file := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte("text"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if len(remote) != 2 || remote["prefix/a.txt"] != "text" || remote["prefix/c.txt"] != "text" {
-		t.Fatalf("wanted a.txt and c.txt preserved, got %v", remote)
+	store := &syncTestStore{objects: map[string]string{}}
+	ctx, cfg := syncTestContext(t, store)
+	for _, want := range []int{2, 0} {
+		value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: 1000}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := value.(syncResult).FilesUploaded; got != want {
+			t.Fatalf("uploaded=%d, want %d", got, want)
+		}
+	}
+}
+
+func TestSyncConcurrentInvocations(t *testing.T) {
+	for _, name := range []string{"first", "second"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			store := &syncTestStore{objects: map[string]string{"prefix/old.txt": "remove"}}
+			for i := 0; i < 40; i++ {
+				file := fmt.Sprintf("%02d.txt", i)
+				if err := os.WriteFile(filepath.Join(dir, file), []byte("text"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				store.objects["prefix/"+file] = "text"
+			}
+			ctx, cfg := syncTestContext(t, store)
+			cfg.Workers = 5
+			value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: 1000, Delete: true}, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := value.(syncResult)
+			if result.FilesDeleted != 1 || result.FilesUploaded != 0 || len(store.objects) != 40 {
+				t.Fatalf("unexpected result: %+v, objects=%d", result, len(store.objects))
+			}
+		})
 	}
 }

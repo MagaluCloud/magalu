@@ -9,6 +9,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MagaluCloud/magalu/mgc/core"
@@ -19,7 +20,7 @@ import (
 	"go.uber.org/zap"
 )
 
-var listObjectsLogger = utils.NewLazyLoader(func() *zap.SugaredLogger {
+var listObjectsLogger = sync.OnceValue(func() *zap.SugaredLogger {
 	return logger().Named("list")
 })
 
