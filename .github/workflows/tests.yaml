@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write # o step "Comment test results on PR" comenta com o GITHUB_TOKEN
 
 jobs:
   test:
@@ -67,56 +68,47 @@ jobs:
           MGC_OBJ_KEY_SECRET: ${{ secrets.MGC_OBJ_KEY_SECRET || ''}}
           MGC_PATH: "mgc/cli/mgc"
 
-      - name: Download pytest results artifact
-        if: github.event_name == 'pull_request'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: pytest-results
-          path: ./pytest-results
-
       - name: Comment test results on PR
         if: github.event_name == 'pull_request'
+        continue-on-error: true # falhar ao comentar não deve derrubar o job
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          TESTS_OUTCOME: ${{ steps.mgccli-tests.outcome }}
         with:
-          github-token: ${{ secrets.GH_PAT2 }}
           script: |
             const fs = require('fs');
             const path = require('path');
-            
-            // Ler o arquivo pytest_output.txt
-            const pytestOutputPath = path.join('./pytest-results', 'pytest_output.txt');
+
+            // Ler o arquivo pytest_output.txt gerado pela action mgccli-tests
+            const pytestOutputPath = path.join('./tmp/mgccli-source', 'pytest_output.txt');
             let testOutput = '';
-            let exitCode = 1; // Default para falha
-            
+
             try {
               if (fs.existsSync(pytestOutputPath)) {
                 testOutput = fs.readFileSync(pytestOutputPath, 'utf8');
-                
-                // Tentar extrair o exit code do output
-                const exitCodeMatch = testOutput.match(/exit_code: (\d+)/);
-                if (exitCodeMatch) {
-                  exitCode = parseInt(exitCodeMatch[1]);
-                }
+              } else {
+                testOutput = 'pytest_output.txt não foi gerado: a action mgccli-tests falhou antes de rodar os testes (verifique os secrets MGC_* e o log do step "Run tests").';
               }
             } catch (error) {
               console.log('Erro ao ler arquivo pytest_output.txt:', error.message);
             }
-            
-            // Determinar status baseado no exit code
-            const testResult = exitCode === 0 ? '✅ PASSED' : '❌ FAILED';
-            const testSummary = exitCode === 0 
-              ? 'Todos os testes passaram com sucesso!' 
+
+            const outcome = process.env.TESTS_OUTCOME;
+            const passed = outcome === 'success';
+            const testResult = passed ? '✅ PASSED' : '❌ FAILED';
+            const testSummary = passed
+              ? 'Todos os testes passaram com sucesso!'
               : 'Alguns testes falharam. Verifique os detalhes abaixo.';
-            
+
             // Criar comentário no PR
             const comment = `## 🧪 Resultados dos Testes
-            
+
             **Status:** ${testResult}
-            
+
             **Resumo:** ${testSummary}
-            
-            **Exit Code:** ${exitCode}
-            
+
+            **Outcome:** ${outcome}
+
             <details>
             <summary>📋 Detalhes dos Testes</summary>
             
@@ -137,4 +129,4 @@ jobs:
             core.setOutput('test-result', testResult);
             core.setOutput('test-summary', testSummary);
             core.setOutput('test-output', testOutput);
-            core.setOutput('exit-code', exitCode.toString());
+            core.setOutput('outcome', outcome);
