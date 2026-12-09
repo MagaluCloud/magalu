@@ -16,15 +16,12 @@ servers:
             enum:
             - br-ne-1
             - br-se1
-            - br-mgl1
             x-mgc-transforms:
             -   type: translate
                 allowMissing: true
                 translations:
                 -   from: br-ne1
                     to: br-ne-1
-                -   from: br-mgl1
-                    to: br-se-1
         env:
             description: Environment to use
             default: api.magalu.cloud
@@ -4384,7 +4381,7 @@ components:
             flows:
                 authorizationCode:
                     authorizationUrl: https://autoseg-idp.luizalabs.com/oauth/authorize
-                    tokenUrl: https://id.magalu.com
+                    tokenUrl: https://auth.magalu.cloud
                     scopes:
                         lbaas.read: Read Load Balancer API resources
                         lbaas.write: Write Load Balancer API resources

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/MagaluCloud/magalu/mgc/core"
@@ -13,7 +15,13 @@ import (
 	mgcHttpPkg "github.com/MagaluCloud/magalu/mgc/core/http"
 	"github.com/MagaluCloud/magalu/mgc/core/profile_manager"
 	"github.com/MagaluCloud/magalu/mgc/sdk/openapi"
+	"github.com/MagaluCloud/magalu/mgc/sdk/preview"
+	"github.com/MagaluCloud/magalu/mgc/sdk/preview/alphasync"
+	"github.com/MagaluCloud/magalu/mgc/sdk/preview/fsstore"
+	"github.com/MagaluCloud/magalu/mgc/sdk/preview/serverpin"
+	"github.com/MagaluCloud/magalu/mgc/sdk/preview/specvalidator"
 	"github.com/MagaluCloud/magalu/mgc/sdk/static"
+	"github.com/MagaluCloud/magalu/mgc/sdk/static/alpha"
 )
 
 // Re-exports from Core
@@ -104,6 +112,76 @@ func (o *Sdk) newOpenApiSource() core.Grouper {
 	return openapi.NewSource(loader, &extensionPrefix)
 }
 
+// The hidden "alpha" goes last: it must give way to the visible one that
+// installed alpha modules bring.
+func (o *Sdk) newPreviewSources() []core.Grouper {
+	extensionPrefix := "x-mgc"
+	return []core.Grouper{
+		preview.NewGroup(preview.Beta, betaStore(), specvalidator.New(), &extensionPrefix),
+		newAlphaGroup(o.alphaStore()),
+		alphasync.NewPreviewRoot(o.alphaConfig()),
+		alpha.GetRoot(),
+	}
+}
+
+func betaStore() preview.Store {
+	return fsstore.New(openapi.BetaSpecs(), "")
+}
+
+func (o *Sdk) alphaStore() preview.Store {
+	return alphasync.InstalledStore(o.alphaDir(), alphasync.TrustedKeys())
+}
+
+func newAlphaGroup(store preview.Store) core.Grouper {
+	extensionPrefix := "x-mgc"
+	return preview.NewGroup(preview.Alpha, serverpin.Wrap(store), specvalidator.New(), &extensionPrefix)
+}
+
+// Each environment has its own alpha modules: one never shows the other's.
+func (o *Sdk) alphaDir() string {
+	var env string
+	_ = o.Config().Get("env", &env)
+	return filepath.Join(o.ProfileManager().Dir(), ".preview", preview.Alpha.Name, alphasync.CurrentEnv(env))
+}
+
+// CheckAlphaUpdates tells, at most once a day, when the installed alpha modules
+// have a newer version or were taken away. It tries once: the retries would
+// sleep past the deadline of the check.
+func (o *Sdk) CheckAlphaUpdates(ctx context.Context) {
+	cfg := o.alphaConfig()
+	cfg.HTTPClient = &http.Client{Transport: newSingleTryTransport(o.version)}
+	alphasync.CheckUpdates(ctx, cfg)
+}
+
+func (o *Sdk) alphaConfig() alphasync.Config {
+	extensionPrefix := "x-mgc"
+	validator := specvalidator.New()
+
+	return alphasync.Config{
+		BaseURL:    alphaBaseURL(),
+		Dir:        o.alphaDir(),
+		CLIVersion: o.version,
+		Keys:       alphasync.TrustedKeys(),
+		HTTPClient: &http.Client{Transport: newHttpTransport(o.version)},
+		Check: func(pkg preview.Package) error {
+			pinned, err := serverpin.Pin(pkg.Spec)
+			if err != nil {
+				return err
+			}
+			pkg.Spec = pinned
+			return preview.Check(preview.Alpha, pkg, validator, &extensionPrefix)
+		},
+		Group: newAlphaGroup,
+	}
+}
+
+func alphaBaseURL() string {
+	if url := os.Getenv("MGC_ALPHA_URL"); url != "" {
+		return url
+	}
+	return alphasync.DefaultBaseURL
+}
+
 func (o *Sdk) RefResolver() core.RefPathResolver {
 	if o.refResolver == nil {
 		o.refResolver = core.NewDocumentRefPathResolver(func() (any, error) { return o.Group(), nil })
@@ -120,10 +198,7 @@ func (o *Sdk) Group() core.Grouper {
 				Description: "All MagaLu Groups & Executors",
 			},
 			func() []core.Grouper {
-				return []core.Grouper{
-					static.GetGroup(),
-					o.newOpenApiSource(),
-				}
+				return append([]core.Grouper{static.GetGroup(), o.newOpenApiSource()}, o.newPreviewSources()...)
 			},
 		)
 	}
@@ -131,13 +206,16 @@ func (o *Sdk) Group() core.Grouper {
 }
 
 func newHttpTransport(version string) http.RoundTripper {
+	return mgcHttpPkg.NewDefaultClientRetryer(newSingleTryTransport(version))
+}
+
+func newSingleTryTransport(version string) http.RoundTripper {
 	userAgent := fmt.Sprintf("MgcCLI/%s (%s; %s)", version, runtime.GOOS, runtime.GOARCH)
 	// To avoid creating a transport with zero values, we leverage
 	// DefaultTransport (exemple: `Proxy: ProxyFromEnvironment`)
 	transport := mgcHttpPkg.DefaultTransport()
 	transport = mgcHttpPkg.NewDefaultClientLogger(transport)
 	transport = newDefaultSdkTransport(transport, userAgent)
-	transport = mgcHttpPkg.NewDefaultClientRetryer(transport)
 	return transport
 }
 
@@ -185,16 +263,16 @@ func init() {
 			ObjectStoreScopeIDs:   []string{"b6afac7e-0afd-42de-b4aa-1bc82a27e307", "5ea6d1f7-20eb-4e80-9a9c-c7923636a4bd"},
 			PublicClientsScopeIDs: map[string]string{"openid": "2836b3ba-093c-416a-92f0-7fc4ee5ac961", "profile": "50447cbf-8a42-4426-8e53-fe84bf0726ad"},
 			RedirectUri:           "http://localhost:8095/callback",
-			LoginUrl:              "https://id.magalu.com/login",
-			TokenUrl:              "https://id.magalu.com/oauth/token",
-			ValidationUrl:         "https://id.magalu.com/oauth/introspect",
-			RefreshUrl:            "https://id.magalu.com/oauth/token",
-			TenantsListUrl:        "https://id.magalu.com/account/api/v2/whoami/tenants",
-			TokenExchangeUrl:      "https://id.magalu.com/oauth/token/exchange",
-			ApiKeysUrlV1:          "https://id.magalu.com/account/api/v1/api-keys",
-			ApiKeysUrlV2:          "https://id.magalu.com/account/api/v2/api-keys",
-			PublicClientsUrl:      "https://id.magalu.com/account/api/v1/external/clients",
-			ClientsV2Url:          "https://id.magalu.com/account/api/v2/clients",
+			LoginUrl:              "https://auth.magalu.cloud/login",
+			TokenUrl:              "https://auth.magalu.cloud/oauth/token",
+			ValidationUrl:         "https://auth.magalu.cloud/oauth/introspect",
+			RefreshUrl:            "https://auth.magalu.cloud/oauth/token",
+			TenantsListUrl:        "https://auth.magalu.cloud/account/api/v2/whoami/tenants",
+			TokenExchangeUrl:      "https://auth.magalu.cloud/oauth/token/exchange",
+			ApiKeysUrlV1:          "https://auth.magalu.cloud/account/api/v1/api-keys",
+			ApiKeysUrlV2:          "https://auth.magalu.cloud/account/api/v2/api-keys",
+			PublicClientsUrl:      "https://auth.magalu.cloud/account/api/v1/external/clients",
+			ClientsV2Url:          "https://auth.magalu.cloud/account/api/v2/clients",
 		},
 		"pre-prod": {
 			ClientId:              "dByqQVtHcs07b_O9jpUDgfV5UCskh9TbC64WUXEdVHE",
