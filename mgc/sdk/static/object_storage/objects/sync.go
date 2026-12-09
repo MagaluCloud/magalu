@@ -56,8 +56,8 @@ var getSync = utils.NewLazyLoader[core.Executor](func() core.Executor {
 	)
 
 	return core.NewExecuteResultOutputOptions(executor, func(exec core.Executor, result core.Result) string {
-		return "template={{if and (eq .deleted 0) (eq .uploaded 0)}}Already Synced{{- else}}" +
-			"Synced files from {{.src}} to {{.dst}}\n- {{.uploaded}} files uploaded\n- {{if .hasDeleted}}{{.deleted}} files deleted\n\nDeleted files:\n-{{.deletedFiles}}{{- else}}{{.deleted}} files to be deleted with the --delete parameter{{- end}}{{- end}}\n"
+		return "template={{if and (eq .deleted 0) (eq .uploaded 0)}}No files uploaded or deleted{{- else}}" +
+			"Synced files from {{.src}} to {{.dst}}\n- {{.uploaded}} files uploaded\n- {{.deleted}} files deleted{{if .hasDeleted}}\n\nDeleted files:\n-{{.deletedFiles}}{{end}}{{- end}}\n"
 	})
 })
 
@@ -131,7 +131,7 @@ func sync(ctx context.Context, params syncParams, cfg common.Config) (result cor
 
 	var deletedFiles []string
 	var deletedFileList string
-	if params.Delete {
+	if params.Delete && len(bucketFiles) > 0 {
 		for key := range bucketFiles {
 			deletedFiles = append(deletedFiles, key)
 		}
@@ -142,17 +142,15 @@ func sync(ctx context.Context, params syncParams, cfg common.Config) (result cor
 		}
 		err = common.DeleteObjects(ctx, delOb, cfg)
 		if err != nil {
-			logger().Debugw("error deleting objects", "error", err)
+			return nil, fmt.Errorf("failed to delete objects (some objects may already have been deleted): %w", err)
 		}
-		if len(deletedFiles) > 0 {
-			deletedFileList = "/" + strings.Join(deletedFiles, ", /")
-		}
+		deletedFileList = "/" + strings.Join(deletedFiles, ", /")
 	}
 
 	return syncResult{
 		Source:        params.Local,
 		Destination:   params.Bucket,
-		FilesDeleted:  len(bucketFiles),
+		FilesDeleted:  len(deletedFiles),
 		FilesUploaded: uploaded,
 		Deleted:       len(deletedFiles) > 0,
 		DeletedFiles:  deletedFileList,

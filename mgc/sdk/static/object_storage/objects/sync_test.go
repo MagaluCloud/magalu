@@ -34,6 +34,8 @@ type syncTestStore struct {
 	lists, heads int
 	puts         int
 	deleted      []string
+	deleteError  bool
+	deleteStatus int
 }
 
 func (s *syncTestStore) serve(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +76,11 @@ func (s *syncTestStore) serve(w http.ResponseWriter, r *http.Request) {
 		s.objects[key] = string(body)
 		s.puts++
 	case http.MethodPost:
+		if s.deleteStatus != 0 {
+			w.WriteHeader(s.deleteStatus)
+			fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`)
+			return
+		}
 		if !r.URL.Query().Has("delete") {
 			http.Error(w, "missing delete query", 400)
 			return
@@ -90,8 +97,12 @@ func (s *syncTestStore) serve(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "<DeleteResult>")
 		for _, object := range request.Objects {
 			s.deleted = append(s.deleted, object.Key)
-			delete(s.objects, object.Key)
-			fmt.Fprintf(w, "<Deleted><Key>%s</Key></Deleted>", object.Key)
+			if s.deleteError {
+				fmt.Fprintf(w, "<Error><Key>%s</Key><Code>AccessDenied</Code><Message>denied</Message></Error>", object.Key)
+			} else {
+				delete(s.objects, object.Key)
+				fmt.Fprintf(w, "<Deleted><Key>%s</Key></Deleted>", object.Key)
+			}
 		}
 		fmt.Fprint(w, "</DeleteResult>")
 	default:
@@ -193,6 +204,73 @@ func TestSyncRejectsInvalidBatchBeforeRequests(t *testing.T) {
 		if err == nil || store.lists != 0 {
 			t.Fatalf("batch=%d error=%v list requests=%d", batch, err, store.lists)
 		}
+	}
+}
+
+func TestSyncDeletionResults(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		delete, deleteError bool
+		deleteStatus        int
+		workers, batch      int
+	}{
+		{name: "without delete", workers: 1, batch: 1000},
+		{name: "delete worker 1", delete: true, workers: 1, batch: 1000},
+		{name: "delete workers 2", delete: true, workers: 2, batch: 1},
+		{name: "HTTP error", delete: true, deleteStatus: 403, workers: 2, batch: 1000},
+		{name: "HTTP 200 with object error", delete: true, deleteError: true, workers: 2, batch: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("text"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			store := &syncTestStore{objects: map[string]string{"prefix/a.txt": "text", "prefix/b.txt": "text", "prefix/c.txt": "text"}, deleteError: tc.deleteError, deleteStatus: tc.deleteStatus}
+			ctx, cfg := syncTestContext(t, store)
+			cfg.Workers = tc.workers
+			value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: tc.batch, Delete: tc.delete}, cfg)
+			if tc.deleteError || tc.deleteStatus != 0 {
+				if err == nil || value != nil || !strings.Contains(err.Error(), "AccessDenied") {
+					t.Fatalf("value=%v error=%v", value, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := value.(syncResult)
+			wantDeleted := 0
+			if tc.delete {
+				wantDeleted = 2
+			}
+			if result.FilesDeleted != wantDeleted || result.FilesUploaded != 0 || result.Deleted != tc.delete {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+			if !tc.delete && (result.DeletedFiles != "" || len(store.deleted) != 0) {
+				t.Fatalf("reported or attempted deletions without --delete: %+v", result)
+			}
+			if tc.delete {
+				deletedFiles := strings.Split(result.DeletedFiles, ", ")
+				sort.Strings(deletedFiles)
+				if strings.Join(deletedFiles, ", ") != "/prefix/b.txt, /prefix/c.txt" {
+					t.Fatalf("unexpected deleted files: %q", result.DeletedFiles)
+				}
+			}
+			if _, ok := store.objects["prefix/a.txt"]; !ok {
+				t.Fatal("deleted local file a.txt")
+			}
+			// The next run must neither upload nor delete unchanged objects.
+			if tc.delete {
+				value, err = sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: tc.batch, Delete: true}, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next := value.(syncResult)
+				if next.FilesDeleted != 0 || next.FilesUploaded != 0 {
+					t.Fatalf("nonempty repeated sync: %+v", next)
+				}
+			}
+		})
 	}
 }
 
