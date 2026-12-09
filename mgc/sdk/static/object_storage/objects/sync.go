@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"net/url"
 	"os"
+	"path"
+	"sort"
 	"strings"
 	sy "sync"
 	"time"
@@ -64,6 +68,8 @@ var getSync = utils.NewLazyLoader[core.Executor](func() core.Executor {
 type syncFile struct {
 	source      mgcSchemaPkg.URI
 	destination mgcSchemaPkg.URI
+	key         string
+	skipHead    bool
 	err         error
 }
 
@@ -112,13 +118,11 @@ func sync(ctx context.Context, params syncParams, cfg common.Config) (result cor
 		defer func() { _, _ = progressBar.Stop() }()
 	}
 
-	bucketFiles, err := fillBucketFiles(ctx, params, cfg)
-	if err != nil {
-		return nil, err
-	}
-	for _, file := range files {
-		if file.err == nil {
-			delete(bucketFiles, file.destination.Path())
+	var deletedFiles []string
+	if params.Delete {
+		deletedFiles, err = planSyncDeletes(ctx, params.Bucket, cfg, files)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -129,12 +133,8 @@ func sync(ctx context.Context, params syncParams, cfg common.Config) (result cor
 
 	_, _ = progressBar.Stop()
 
-	var deletedFiles []string
 	var deletedFileList string
-	if params.Delete && len(bucketFiles) > 0 {
-		for key := range bucketFiles {
-			deletedFiles = append(deletedFiles, key)
-		}
+	if len(deletedFiles) > 0 {
 		delOb := common.DeleteObjectsParams{
 			Destination: params.Bucket,
 			ToDelete:    bucketObjectsToWalkDirEntry(ctx, deletedFiles),
@@ -186,24 +186,83 @@ func prepareSyncFiles(basePath, destination mgcSchemaPkg.URI, paths []string) []
 			logger().Warnw("converted filename encoding for sync", "original", pathWithFolder, "converted", fixedPath)
 		}
 		dst := destination.JoinPath(fixedPath)
-		files = append(files, syncFile{source: mgcSchemaPkg.URI(file), destination: dst})
+		files = append(files, syncFile{source: mgcSchemaPkg.URI(file), destination: dst, key: dst.Path()})
 	}
 	return files
 }
 
-func fillBucketFiles(ctx context.Context, params syncParams, cfg common.Config) (map[string]bool, error) {
-	bucketFiles := make(map[string]bool)
-	for entry := range common.ListGenerator(ctx, common.ListObjectsParams{
-		Destination:      params.Bucket,
-		Recursive:        true,
-		PaginationParams: common.PaginationParams{MaxItems: common.MaxBatchSize},
-	}, cfg, nil) {
+func planSyncDeletes(ctx context.Context, destination mgcSchemaPkg.URI, cfg common.Config, files []syncFile) ([]string, error) {
+	prefix := destination.Path()
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	sort.SliceStable(files, func(i, j int) bool { return files[i].key < files[j].key })
+	for i, file := range files {
+		if file.err != nil {
+			return nil, file.err
+		}
+		if file.key == "" || !strings.HasPrefix(file.key, prefix) {
+			return nil, fmt.Errorf("local file %q maps to key %q outside destination prefix %q", file.source, file.key, prefix)
+		}
+		// HEAD and PUT join the decoded key into the request URL again.
+		requestKey, err := url.PathUnescape(path.Clean(file.key))
+		if err != nil || requestKey != file.key {
+			return nil, fmt.Errorf("local file %q maps to ambiguous destination key %q", file.source, file.key)
+		}
+		if i > 0 && files[i-1].key == file.key {
+			return nil, fmt.Errorf("local files %q and %q map to the same destination key %q", files[i-1].source, file.source, file.key)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	dirBucketFiles := common.ListGenerator(ctx, common.ListObjectsParams{
+		Destination:   destination,
+		Recursive:     true,
+		ValidatePages: true,
+		PaginationParams: common.PaginationParams{
+			MaxItems: math.MaxInt,
+		},
+	}, cfg, nil)
+
+	var deletedFiles []string
+	var previousKey string
+	nextLocal := 0
+	for entry := range dirBucketFiles {
 		if err := entry.Err(); err != nil {
 			return nil, err
 		}
-		bucketFiles[entry.Path()] = true
+		object, ok := entry.DirEntry().(*common.BucketContent)
+		if !ok {
+			return nil, fmt.Errorf("expected an object in recursive bucket listing, got %q", entry.Path())
+		}
+		key := object.Key
+		if !strings.HasPrefix(key, prefix) {
+			return nil, fmt.Errorf("bucket listing returned key %q outside destination prefix %q", key, prefix)
+		}
+		if key <= previousKey {
+			return nil, fmt.Errorf("bucket listing is not strictly sorted: %q after %q", key, previousKey)
+		}
+		previousKey = key
+
+		for nextLocal < len(files) && files[nextLocal].key < key {
+			files[nextLocal].skipHead = true
+			nextLocal++
+		}
+		if nextLocal == len(files) || files[nextLocal].key != key {
+			deletedFiles = append(deletedFiles, key)
+			continue
+		}
+		nextLocal++
 	}
-	return bucketFiles, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for nextLocal < len(files) {
+		files[nextLocal].skipHead = true
+		nextLocal++
+	}
+	return deletedFiles, nil
 }
 
 func getFileStats(ctx context.Context, destination mgcSchemaPkg.URI, cfg common.Config) (fileSyncStats, error) {
@@ -332,15 +391,17 @@ func processSyncFile(ctx context.Context, cfg common.Config, file syncFile) (boo
 		return false, err
 	}
 
-	fileStats, err := getFileStats(ctx, file.destination, cfg)
-	if err != nil {
-		logger().Debugw("error getting file stats", "error", err)
-	}
-	isSameSize := info.Size() == fileStats.SourceLength
-	isLocalOlderThenBucket := info.ModTime().Unix() < fileStats.SourceModTime
-	if err == nil && isSameSize && isLocalOlderThenBucket {
-		logger().Debugf("Skipping file [%s] - no change", file.source)
-		return false, nil
+	if !file.skipHead {
+		fileStats, err := getFileStats(ctx, file.destination, cfg)
+		if err != nil {
+			logger().Debugw("error getting file stats", "error", err)
+		}
+		isSameSize := info.Size() == fileStats.SourceLength
+		isLocalOlderThenBucket := info.ModTime().Unix() < fileStats.SourceModTime
+		if err == nil && isSameSize && isLocalOlderThenBucket {
+			logger().Debugf("Skipping file [%s] - no change", file.source)
+			return false, nil
+		}
 	}
 
 	err = uploadFile(ctx, file.source, file.destination, cfg)

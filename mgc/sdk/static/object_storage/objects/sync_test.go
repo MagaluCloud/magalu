@@ -16,11 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pterm/pterm"
+
 	"github.com/MagaluCloud/magalu/mgc/core/auth"
 	"github.com/MagaluCloud/magalu/mgc/core/config"
 	corehttp "github.com/MagaluCloud/magalu/mgc/core/http"
 	"github.com/MagaluCloud/magalu/mgc/core/profile_manager"
 	schema "github.com/MagaluCloud/magalu/mgc/core/schema"
+	"github.com/MagaluCloud/magalu/mgc/sdk/openapi"
 	"github.com/MagaluCloud/magalu/mgc/sdk/static/object_storage/common"
 )
 
@@ -34,6 +37,12 @@ type syncTestStore struct {
 	lists, heads int
 	puts         int
 	deleted      []string
+	listErrorAt  int
+	laterPages   []string
+	cancelPage2  context.CancelFunc
+	unsorted     bool
+	listPrefix   bool
+	listOutside  bool
 	deleteError  bool
 	deleteStatus int
 }
@@ -46,18 +55,38 @@ func (s *syncTestStore) serve(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		s.lists++
+		if s.lists == s.listErrorAt {
+			http.Error(w, "list failed", http.StatusServiceUnavailable)
+			return
+		}
+		if s.lists == 2 && s.cancelPage2 != nil {
+			s.cancelPage2()
+		}
+		if page := s.lists - 2; page >= 0 && page < len(s.laterPages) {
+			fmt.Fprint(w, s.laterPages[page])
+			return
+		}
 		q := r.URL.Query()
 		keys := []string{}
 		for k := range s.objects {
-			if strings.HasPrefix(k, q.Get("prefix")) {
+			if s.listOutside || strings.HasPrefix(k, q.Get("prefix")) {
 				keys = append(keys, k)
 			}
 		}
 		sort.Strings(keys)
+		if s.unsorted {
+			keys[len(keys)-2], keys[len(keys)-1] = keys[len(keys)-1], keys[len(keys)-2]
+		}
 		start, _ := strconv.Atoi(q.Get("continuation-token"))
 		limit, _ := strconv.Atoi(q.Get("max-keys"))
 		end := min(start+limit, len(keys))
+		if start > 0 {
+			fmt.Fprint(w, "\uFEFF")
+		}
 		fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated><NextContinuationToken>%d</NextContinuationToken>", end < len(keys), end)
+		if s.listPrefix {
+			fmt.Fprint(w, "<CommonPrefixes><Prefix>unexpected/</Prefix></CommonPrefixes>")
+		}
 		for _, k := range keys[start:end] {
 			fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size></Contents>", k, len(s.objects[k]))
 		}
@@ -183,7 +212,7 @@ func TestSyncRepeatedInvocations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	store := &syncTestStore{objects: map[string]string{}}
+	store := &syncTestStore{objects: map[string]string{}, listErrorAt: 1}
 	ctx, cfg := syncTestContext(t, store)
 	for _, want := range []int{2, 0} {
 		value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: 1000}, cfg)
@@ -193,6 +222,56 @@ func TestSyncRepeatedInvocations(t *testing.T) {
 		if got := value.(syncResult).FilesUploaded; got != want {
 			t.Fatalf("uploaded=%d, want %d", got, want)
 		}
+	}
+	if store.lists != 0 || store.heads != 4 {
+		t.Fatalf("expected four HEADs and no LIST, got HEAD=%d LIST=%d", store.heads, store.lists)
+	}
+}
+
+func TestSyncWithoutDeleteContinuesAfterInvalidFilename(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "\x01\xff.txt"), []byte("invalid"), 0600); err != nil {
+		t.Skipf("filesystem rejected an invalid UTF-8 filename: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "valid.txt"), []byte("valid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &syncTestStore{objects: map[string]string{}}
+	ctx, cfg := syncTestContext(t, store)
+	_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: 1000}, cfg)
+	if err == nil || !strings.Contains(err.Error(), "1 of 2 file(s) failed to sync") {
+		t.Fatalf("expected invalid filename error, got %v", err)
+	}
+	if store.lists != 0 || store.puts != 1 || store.objects["prefix/valid.txt"] != "valid" {
+		t.Fatalf("expected valid file to sync, got LIST=%d PUT=%d objects=%v", store.lists, store.puts, store.objects)
+	}
+}
+
+func TestSyncAbortsOnInventoryFailure(t *testing.T) {
+	for _, transportError := range []bool{false, true} {
+		t.Run(fmt.Sprint(transportError), func(t *testing.T) {
+			store := &syncTestStore{objects: map[string]string{}, listErrorAt: 1}
+			ctx, cfg := syncTestContext(t, store)
+			if transportError {
+				ctx = corehttp.NewClientContext(ctx, corehttp.NewClient(syncTestTransport(func(*http.Request) (*http.Response, error) { return nil, fmt.Errorf("transport failed") })))
+			}
+			ctx = openapi.WithRawOutputFlag(ctx, false)
+			before := len(pterm.ActiveProgressBarPrinters)
+			t.Cleanup(func() {
+				for _, bar := range pterm.ActiveProgressBarPrinters[before:] {
+					_, _ = bar.Stop()
+				}
+				pterm.ActiveProgressBarPrinters = pterm.ActiveProgressBarPrinters[:before]
+			})
+			_, err := sync(ctx, syncParams{Local: schema.URI(t.TempDir()), Bucket: "bucket/prefix/", BatchSize: 1000, Delete: true}, cfg)
+			if err == nil {
+				t.Fatal("expected inventory failure")
+			}
+			if len(pterm.ActiveProgressBarPrinters) != before+1 || pterm.ActiveProgressBarPrinters[before].IsActive {
+				t.Fatal("progress bar was not started and stopped on inventory failure")
+			}
+		})
 	}
 }
 
@@ -299,4 +378,119 @@ func TestSyncConcurrentInvocations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSyncDeletesAcrossPages(t *testing.T) {
+	store := &syncTestStore{objects: pagedSyncTestObjects()}
+	store.objects["outside.txt"] = "keep"
+	dir := t.TempDir()
+	for name, content := range map[string]string{"0999.txt": "text", "1000.txt": "changed", "1001.txt": "new"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cfg := syncTestContext(t, store)
+	value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: 500, Delete: true}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := value.(syncResult)
+	if result.FilesDeleted != 999 || result.FilesUploaded != 2 || store.lists != 2 || len(store.deleted) != 999 || store.heads != 2 {
+		t.Fatalf("deleted=%d uploaded=%d lists=%d sent=%d heads=%d", result.FilesDeleted, result.FilesUploaded, store.lists, len(store.deleted), store.heads)
+	}
+	if len(store.objects) != 4 || store.objects["outside.txt"] != "keep" || store.objects["prefix/0999.txt"] != "text" || store.objects["prefix/1000.txt"] != "changed" || store.objects["prefix/1001.txt"] != "new" {
+		t.Fatalf("unexpected remaining objects: %v", store.objects)
+	}
+}
+
+func TestSyncRejectsIncompleteOrUnsortedListings(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		listErrorAt int
+		laterPages  []string
+		cancelPage2 bool
+		unsorted    bool
+		listPrefix  bool
+		listOutside bool
+		wantLists   int
+		wantError   string
+	}{
+		{name: "second page failed", listErrorAt: 2, wantLists: 2, wantError: "503"},
+		{name: "invalid second page envelope", laterPages: []string{"<Error/>"}, wantLists: 2, wantError: "ListBucketResult"},
+		{name: "invalid XML before page", laterPages: []string{"garbage<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"}, wantLists: 2, wantError: "ListBucketResult"},
+		{name: "invalid XML after page", laterPages: []string{"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult><"}, wantLists: 2, wantError: "ListBucketResult"},
+		{name: "missing truncation flag", laterPages: []string{"<ListBucketResult/>"}, wantLists: 2, wantError: "incomplete ListBucketResult"},
+		{name: "empty truncation flag", laterPages: []string{"<ListBucketResult><IsTruncated/></ListBucketResult>"}, wantLists: 2, wantError: "incomplete ListBucketResult"},
+		{name: "missing continuation token", laterPages: []string{"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"}, wantLists: 2, wantError: "continuation token"},
+		{name: "repeated continuation token", laterPages: []string{emptyTruncatedSyncPage("1000")}, wantLists: 2, wantError: "continuation token"},
+		{name: "cycle of empty pages", laterPages: []string{emptyTruncatedSyncPage("A"), emptyTruncatedSyncPage("B"), emptyTruncatedSyncPage("A")}, wantLists: 4, wantError: "continuation token"},
+		{name: "cancellation during second page", cancelPage2: true, wantLists: 2, wantError: "context canceled"},
+		{name: "keys out of order across pages", unsorted: true, wantLists: 2, wantError: "not strictly sorted"},
+		{name: "unexpected common prefix", listPrefix: true, wantLists: 1, wantError: "expected an object"},
+		{name: "key outside prefix", listOutside: true, wantLists: 1, wantError: "outside destination prefix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &syncTestStore{objects: pagedSyncTestObjects(), listErrorAt: tc.listErrorAt, laterPages: tc.laterPages, unsorted: tc.unsorted, listPrefix: tc.listPrefix, listOutside: tc.listOutside}
+			store.objects["outside.txt"] = "keep"
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "new.txt"), []byte("new"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cfg := syncTestContext(t, store)
+			if tc.cancelPage2 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				store.cancelPage2 = cancel
+			}
+			_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: 500, Delete: true}, cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("expected %s, got %v", tc.wantError, err)
+			}
+			if store.lists != tc.wantLists || len(store.deleted) != 0 || store.puts != 0 {
+				t.Fatalf("unexpected requests: LIST=%d PUT=%d DELETE objects=%d", store.lists, store.puts, len(store.deleted))
+			}
+		})
+	}
+}
+
+func emptyTruncatedSyncPage(token string) string {
+	return "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>" + token + "</NextContinuationToken></ListBucketResult>"
+}
+
+func TestSyncRejectsAmbiguousLocalKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, bucket, remote, wantError string
+		files                           []string
+	}{
+		{name: "key outside destination prefix", files: []string{"a.txt"}, bucket: "bucket/prefix//sub/", remote: "prefix//sub/a.txt", wantError: "outside destination prefix"},
+		{name: "key changes in HTTP request", files: []string{"a%2F..%2Fx.txt"}, bucket: "bucket/prefix/", remote: "prefix/x.txt", wantError: "ambiguous destination key"},
+		{name: "two files map to the same key", files: []string{"a.txt", "%61.txt"}, bucket: "bucket/prefix/", remote: "prefix/a.txt", wantError: "same destination key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, file := range tc.files {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte("text"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := &syncTestStore{objects: map[string]string{tc.remote: "text"}}
+			ctx, cfg := syncTestContext(t, store)
+			_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: schema.URI(tc.bucket), BatchSize: 1000, Delete: true}, cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("expected %s, got %v", tc.wantError, err)
+			}
+			if store.lists != 0 || store.puts != 0 || len(store.deleted) != 0 {
+				t.Fatalf("unexpected requests: LIST=%d PUT=%d DELETE objects=%d", store.lists, store.puts, len(store.deleted))
+			}
+		})
+	}
+}
+
+func pagedSyncTestObjects() map[string]string {
+	objects := make(map[string]string, 1001)
+	for i := 0; i < 1001; i++ {
+		objects[fmt.Sprintf("prefix/%04d.txt", i)] = "text"
+	}
+	return objects
 }
