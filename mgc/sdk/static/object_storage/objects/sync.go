@@ -23,6 +23,12 @@ type UploadCounter struct {
 	v  uint64
 }
 
+type syncFile struct {
+	source      mgcSchemaPkg.URI
+	destination mgcSchemaPkg.URI
+	err         error
+}
+
 type fileSyncStats struct {
 	SourceLength  int64
 	SourceModTime int64
@@ -88,12 +94,12 @@ func sync(ctx context.Context, params syncParams, cfg common.Config) (result cor
 		return nil, fmt.Errorf("local path must be a folder")
 	}
 
-	files, err := walkDir(ctx, basePath.String(), false, nil)
+	paths, err := walkDir(ctx, basePath.String(), false, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	totalFiles := len(files)
+	totalFiles := len(paths)
 	progressBar := pterm.DefaultProgressbar.
 		WithTotal(totalFiles).
 		WithTitle("Syncing files").
@@ -105,7 +111,14 @@ func sync(ctx context.Context, params syncParams, cfg common.Config) (result cor
 
 	fillBucketFiles(ctx, params, cfg)
 
-	err = processSyncFiles(ctx, cfg, params.Local, params.Bucket, basePath.String(), files, progressBar)
+	files := prepareSyncFiles(basePath, params.Bucket, paths)
+	for _, file := range files {
+		if file.err == nil {
+			delete(allBucketFiles, "/"+file.destination.Path())
+		}
+	}
+
+	err = processSyncFiles(ctx, cfg, files, progressBar)
 
 	if err != nil {
 		return nil, err
@@ -219,16 +232,16 @@ func (c *UploadCounter) Value() uint64 {
 	return c.v
 }
 
-func processSyncFiles(ctx context.Context, cfg common.Config, source, destination mgcSchemaPkg.URI, basePath string, files []string, progressBar *pterm.ProgressbarPrinter) error {
+func processSyncFiles(ctx context.Context, cfg common.Config, files []syncFile, progressBar *pterm.ProgressbarPrinter) error {
 	results := make(chan error, cfg.Workers)
-	filesChan := make(chan string, cfg.Workers)
+	filesChan := make(chan syncFile, cfg.Workers)
 
 	var wg sy.WaitGroup
 	wg.Add(cfg.Workers)
 	for i := 0; i < cfg.Workers; i++ {
 		go func() {
 			defer wg.Done()
-			syncWorker(ctx, cfg, source, destination, basePath, filesChan, results, progressBar)
+			syncWorker(ctx, cfg, filesChan, results, progressBar)
 		}()
 	}
 
@@ -262,14 +275,14 @@ func processSyncFiles(ctx context.Context, cfg common.Config, source, destinatio
 	return nil
 }
 
-func syncWorker(ctx context.Context, cfg common.Config, source, destination mgcSchemaPkg.URI, basePath string, files <-chan string, results chan<- error, progressBar *pterm.ProgressbarPrinter) {
+func syncWorker(ctx context.Context, cfg common.Config, files <-chan syncFile, results chan<- error, progressBar *pterm.ProgressbarPrinter) {
 	for {
 		select {
 		case file, ok := <-files:
 			if !ok {
 				return
 			}
-			err := processSyncFile(ctx, cfg, source, destination, basePath, file, progressBar)
+			err := processSyncFile(ctx, cfg, file, progressBar)
 			if err != nil {
 				select {
 				case results <- err:
@@ -283,36 +296,34 @@ func syncWorker(ctx context.Context, cfg common.Config, source, destination mgcS
 	}
 }
 
-func processSyncFile(ctx context.Context, cfg common.Config, source, destination mgcSchemaPkg.URI, basePath, file string, progressBar *pterm.ProgressbarPrinter) error {
-	normalizedSource, err := common.GetAbsSystemURI(mgcSchemaPkg.URI(file))
-	if err != nil {
-		logger().Debugw("error with path", "error", err)
-		return nil
+func prepareSyncFiles(basePath, destination mgcSchemaPkg.URI, paths []string) []syncFile {
+	files := make([]syncFile, 0, len(paths))
+	for _, path := range paths {
+		relative := strings.TrimPrefix(path, basePath.String())
+		fixed, converted, err := common.FixFilenameEncoding(relative)
+		if err != nil {
+			files = append(files, syncFile{err: &common.ObjectError{Url: mgcSchemaPkg.URI(relative), Err: fmt.Errorf("skipping file: %w", err)}})
+			continue
+		}
+		if converted {
+			logger().Warnw("converted filename encoding for sync", "original", relative, "converted", fixed)
+		}
+		files = append(files, syncFile{source: mgcSchemaPkg.URI(path), destination: destination.JoinPath(fixed)})
+	}
+	return files
+}
+
+func processSyncFile(ctx context.Context, cfg common.Config, file syncFile, progressBar *pterm.ProgressbarPrinter) error {
+	if file.err != nil {
+		return file.err
 	}
 
-	pathWithFolder := strings.TrimPrefix(file, basePath)
-
-	fixedPathWithFolder, converted, err := common.FixFilenameEncoding(pathWithFolder)
-	if err != nil {
-		return &common.ObjectError{Url: mgcSchemaPkg.URI(pathWithFolder), Err: fmt.Errorf("skipping file: %w", err)}
-	}
-	if converted {
-		logger().Warnw("converted filename encoding for sync", "original", pathWithFolder, "converted", fixedPathWithFolder)
-	}
-	pathWithFolder = fixedPathWithFolder
-
-	normalizedDestination := destination.JoinPath(pathWithFolder)
-
-	info, err := os.Stat(file)
+	info, err := os.Stat(file.source.String())
 	if err != nil {
 		return err
 	}
 
-	if allBucketFiles[pathWithFolder] {
-		delete(allBucketFiles, pathWithFolder)
-	}
-
-	fileStats, err := getFileStats(ctx, normalizedDestination, cfg)
+	fileStats, err := getFileStats(ctx, file.destination, cfg)
 	if err != nil {
 		logger().Debugw("error getting file stats", "error", err)
 	}
@@ -320,14 +331,14 @@ func processSyncFile(ctx context.Context, cfg common.Config, source, destination
 	isSameSize := info.Size() == fileStats.SourceLength
 	isLocalOlderThenBucket := info.ModTime().Unix() < fileStats.SourceModTime
 	if err == nil && isSameSize && isLocalOlderThenBucket {
-		logger().Debug("Skipping file [%s] - no change", normalizedSource)
+		logger().Debug("Skipping file [%s] - no change", file.source)
 		progressBar.Increment()
 		return nil
 	}
 
-	err = uploadFile(ctx, normalizedSource, normalizedDestination, cfg)
+	err = uploadFile(ctx, file.source, file.destination, cfg)
 	if err != nil {
-		return &common.ObjectError{Url: mgcSchemaPkg.URI(normalizedSource.Path()), Err: err}
+		return &common.ObjectError{Url: mgcSchemaPkg.URI(file.source.Path()), Err: err}
 	}
 
 	uploadFiles.Increment()
