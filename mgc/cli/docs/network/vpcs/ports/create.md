@@ -13,6 +13,7 @@ mgc network vpcs ports create [vpc-id] [flags]
 ## Flags:
 ```
     --cli.list-links enum[=table]        List all available links for this command (one of "json", "table" or "yaml")
+    --enable-ipv6                        Enable IPv6 for the port
     --has-pip                            Has Pip
     --has-sg                             Has Sg
 -h, --help                               help for create
