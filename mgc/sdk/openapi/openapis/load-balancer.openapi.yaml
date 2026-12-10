@@ -2991,6 +2991,14 @@ components:
                     description: Indicates wheter the connections to a unhealthy host
                         should be closed or not
                     default: false
+                proxy_protocol:
+                    type: boolean
+                    title: Proxy Protocol
+                    description: When active the downstream connection is assumed
+                        to come from a proxy which places the original coordinates
+                        (IP, PORT) into a connection-string. Load Balancer then extracts
+                        these and uses them as the remote address.
+                    default: false
                 health_check_id:
                     anyOf:
                     -   type: string
@@ -3009,6 +3017,7 @@ components:
                 description: Some optional backend description 1
                 health_check_id: 00000000-0000-0000-0000-000000000000
                 name: nlb-backend-1
+                proxy_protocol: true
                 targets:
                 -   nic_id: 00000000-0000-0000-0000-000000000000
                     port: 80
@@ -3114,6 +3123,14 @@ components:
                     description: Indicates wheter the connections to a unhealthy host
                         should be closed or not
                     default: false
+                proxy_protocol:
+                    type: boolean
+                    title: Proxy Protocol
+                    description: When active the downstream connection is assumed
+                        to come from a proxy which places the original coordinates
+                        (IP, PORT) into a connection-string. Load Balancer then extracts
+                        these and uses them as the remote address.
+                    default: false
             type: object
             required:
             - name
@@ -3127,6 +3144,7 @@ components:
                 health_check_name: nlb-health-check-1
                 name: nlb-backend-1
                 panic_threshold: 50
+                proxy_protocol: true
                 targets:
                 -   nic_id: 00000000-0000-0000-0000-000000000000
                     port: 80
@@ -3194,6 +3212,14 @@ components:
                     title: Close Connections On Host Health Failure
                     description: Indicates wheter the connections to a unhealthy host
                         should be closed or not
+                proxy_protocol:
+                    type: boolean
+                    title: Proxy Protocol
+                    description: When active the downstream connection is assumed
+                        to come from a proxy which places the original coordinates
+                        (IP, PORT) into a connection-string. Load Balancer then extracts
+                        these and uses them as the remote address.
+                    default: false
             type: object
             title: NetworkBackendUpdateRequest
             description: Used to request the update of an existing Network Backend.
@@ -3201,6 +3227,7 @@ components:
                 close_connections_on_host_health_failure: false
                 health_check_id: 00000000-0000-0000-0000-000000000000
                 panic_threshold: 50
+                proxy_protocol: true
         lbaas_api_product__routes__v0__network_load_balancer__schemas__request__NetworkLoadBalancerRequest:
             properties:
                 name:
@@ -3440,6 +3467,9 @@ components:
                 close_connections_on_host_health_failure:
                     type: boolean
                     title: Close Connections On Host Health Failure
+                proxy_protocol:
+                    type: boolean
+                    title: Proxy Protocol
                 targets_type:
                     $ref: '#/components/schemas/BackendType'
                 targets:
@@ -3465,6 +3495,7 @@ components:
             - name
             - balance_algorithm
             - close_connections_on_host_health_failure
+            - proxy_protocol
             - targets_type
             - targets
             - created_at
@@ -3480,6 +3511,7 @@ components:
                 name: nlb-backend-1
                 panic_threshold: 50
                 port: 8000
+                proxy_protocol: false
                 targets:
                 -   created_at: '2024-01-01T00:00:00Z'
                     id: 00000000-0000-0000-0000-000000000000

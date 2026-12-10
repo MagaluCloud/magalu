@@ -22,6 +22,7 @@ mgc load-balancer network-backends create [load-balancer-id] [flags]
     --load-balancer-id uuid                      load_balancer_id: ID of the attached Load Balancer (required)
     --name string                                The unique name of the backend (max character count: 64) (required)
     --panic-threshold number                     Panic Threshold: Minimum percentage of failed upstreams that load balancer will consider to give an alert (range: 0 - 100)
+    --proxy-protocol                             Proxy Protocol: When active the downstream connection is assumed to come from a proxy which places the original coordinates (IP, PORT) into a connection-string. Load Balancer then extracts these and uses them as the remote address.
     --targets array                              Targets: The list of target configurations for the backend (at least one of: array or array)
                                                  Use --targets=help for more details
     --targets-type enum                          Targets Type: The type of targets used by the backend (e.g., instance, raw) (one of "instance" or "raw") (required)
