@@ -12,9 +12,11 @@ mgc network vpcs create [flags]
 
 ## Flags:
 ```
-    --description string   Optional description for the VPC. Must not contain special characters, max 200 chars.
--h, --help                 help for create
-    --name string          Name of the VPC. Must be alphanumeric or hyphens, max 50 chars. (required)
+    --cli.list-links enum[=table]   List all available links for this command (one of "json", "table" or "yaml")
+    --description string            Optional description for the VPC. Must not contain special characters, max 200 chars.
+    --enable-ipv6                   Enable IPv6 for the VPC.
+-h, --help                          help for create
+    --name string                   Name of the VPC. Must be alphanumeric or hyphens, max 50 chars. (required)
 ```
 
 ## Global Flags:
