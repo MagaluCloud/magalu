@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sync"
 
 	"github.com/MagaluCloud/magalu/mgc/core"
 	"github.com/MagaluCloud/magalu/mgc/core/pipeline"
@@ -16,14 +17,9 @@ import (
 	"go.uber.org/zap"
 )
 
-var deleteObjectsLogger *zap.SugaredLogger
-
-func deleteLogger() *zap.SugaredLogger {
-	if deleteObjectsLogger == nil {
-		deleteObjectsLogger = logger().Named("delete")
-	}
-	return deleteObjectsLogger
-}
+var deleteLogger = sync.OnceValue(func() *zap.SugaredLogger {
+	return logger().Named("delete")
+})
 
 type DeleteObjectParams struct {
 	Destination mgcSchemaPkg.URI `json:"dst" jsonschema:"description=Path of the object to be deleted,example=bucket1/file.txt" mgc:"positional"`

@@ -69,8 +69,6 @@ type syncFile struct {
 	err error
 }
 
-var uploadFiles = &UploadCounter{}
-
 func sync(ctx context.Context, params syncParams, cfg common.Config) (result core.Value, err error) {
 	if !strings.HasPrefix(string(params.Bucket), common.URIPrefix) {
 		logger().Debugw("Bucket path missing prefix, adding prefix")
@@ -121,7 +119,7 @@ func sync(ctx context.Context, params syncParams, cfg common.Config) (result cor
 		}
 	}
 
-	err = processSyncFiles(ctx, cfg, files, progressBar)
+	uploaded, err := processSyncFiles(ctx, cfg, files, progressBar)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +144,7 @@ func sync(ctx context.Context, params syncParams, cfg common.Config) (result cor
 		Source:        params.Local,
 		Destination:   params.Bucket,
 		FilesDeleted:  len(deletedFiles),
-		FilesUploaded: int(uploadFiles.Value()),
+		FilesUploaded: uploaded,
 		Deleted:       len(deletedFiles) > 0,
 		DeletedFiles:  deletedFileList,
 	}, nil
@@ -254,19 +252,23 @@ func (c *UploadCounter) Increment() {
 }
 
 func (c *UploadCounter) Value() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.v
 }
 
-func processSyncFiles(ctx context.Context, cfg common.Config, files []syncFile, progressBar *pterm.ProgressbarPrinter) error {
+func processSyncFiles(ctx context.Context, cfg common.Config, files []syncFile, progressBar *pterm.ProgressbarPrinter) (int, error) {
 	results := make(chan error, cfg.Workers)
 	filesChan := make(chan syncFile, cfg.Workers)
 
+	var uploaded UploadCounter
+	var progressMu sy.Mutex
 	var wg sy.WaitGroup
 	wg.Add(cfg.Workers)
 	for i := 0; i < cfg.Workers; i++ {
 		go func() {
 			defer wg.Done()
-			syncWorker(ctx, cfg, filesChan, results, progressBar)
+			syncWorker(ctx, cfg, filesChan, results, progressBar, &progressMu, &uploaded)
 		}()
 	}
 
@@ -294,62 +296,64 @@ func processSyncFiles(ctx context.Context, cfg common.Config, files []syncFile, 
 	}
 
 	if len(errs) > 0 {
-		return fmt.Errorf("%d of %d file(s) failed to sync:\n%w", len(errs), len(files), errors.Join(errs...))
+		return 0, fmt.Errorf("%d of %d file(s) failed to sync:\n%w", len(errs), len(files), errors.Join(errs...))
 	}
 
-	return nil
+	return int(uploaded.Value()), ctx.Err()
 }
 
-func syncWorker(ctx context.Context, cfg common.Config, files <-chan syncFile, results chan<- error, progressBar *pterm.ProgressbarPrinter) {
+func syncWorker(ctx context.Context, cfg common.Config, files <-chan syncFile, results chan<- error, progressBar *pterm.ProgressbarPrinter, progressMu *sy.Mutex, uploads *UploadCounter) {
 	for {
 		select {
 		case file, ok := <-files:
 			if !ok {
 				return
 			}
-			err := processSyncFile(ctx, cfg, file, progressBar)
+			uploaded, err := processSyncFile(ctx, cfg, file)
 			if err != nil {
 				select {
 				case results <- err:
 				case <-ctx.Done():
 					return
 				}
+				continue
 			}
+			if uploaded {
+				uploads.Increment()
+			}
+			progressMu.Lock()
+			progressBar.Increment()
+			progressMu.Unlock()
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-func processSyncFile(ctx context.Context, cfg common.Config, file syncFile, progressBar *pterm.ProgressbarPrinter) error {
+func processSyncFile(ctx context.Context, cfg common.Config, file syncFile) (bool, error) {
 	if file.err != nil {
-		return file.err
+		return false, file.err
 	}
-
 	info, err := os.Stat(file.source.String())
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	fileStats, err := getFileStats(ctx, file.destination, cfg)
 	if err != nil {
 		logger().Debugw("error getting file stats", "error", err)
 	}
-
 	isSameSize := info.Size() == fileStats.SourceLength
 	isLocalOlderThenBucket := info.ModTime().Unix() < fileStats.SourceModTime
 	if err == nil && isSameSize && isLocalOlderThenBucket {
-		logger().Debug("Skipping file [%s] - no change", file.source)
-		progressBar.Increment()
-		return nil
+		logger().Debugf("Skipping file [%s] - no change", file.source)
+		return false, nil
 	}
 
 	err = uploadFile(ctx, file.source, file.destination, cfg)
 	if err != nil {
-		return &common.ObjectError{Url: mgcSchemaPkg.URI(file.source.Path()), Err: err}
+		return false, &common.ObjectError{Url: mgcSchemaPkg.URI(file.source.Path()), Err: err}
 	}
 
-	uploadFiles.Increment()
-	progressBar.Increment()
-	return nil
+	return true, nil
 }

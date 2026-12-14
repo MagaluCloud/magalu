@@ -116,7 +116,7 @@ func syncTestContext(t *testing.T, store *syncTestStore) (context.Context, commo
 	a := auth.New(nil, &client.Client, pm, conf)
 	ctx := auth.NewContext(context.Background(), a)
 	ctx = corehttp.NewClientContext(ctx, client)
-	return ctx, common.Config{Workers: 1, ChunkSize: 8, Region: "br-se1", NetworkConfig: config.NetworkConfig{ServerUrl: "http://test.invalid"}}
+	return ctx, common.Config{Workers: 2, ChunkSize: 8, Region: "br-se1", NetworkConfig: config.NetworkConfig{ServerUrl: "http://test.invalid"}}
 }
 
 func TestSyncPreservesLocalObjects(t *testing.T) {
@@ -168,6 +168,29 @@ func TestSyncPreservesLocalObjects(t *testing.T) {
 	}
 }
 
+func TestSyncRepeatedInvocations(t *testing.T) {
+	dir := t.TempDir()
+	for _, file := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte("text"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := &syncTestStore{objects: map[string]string{}}
+	ctx, cfg := syncTestContext(t, store)
+	for _, want := range []int{2, 0} {
+		value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/"}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := value.(syncResult).FilesUploaded; got != want {
+			t.Fatalf("uploaded=%d, want %d", got, want)
+		}
+	}
+	if store.lists != 0 || store.heads != 4 {
+		t.Fatalf("expected four HEADs and no LIST, got HEAD=%d LIST=%d", store.heads, store.lists)
+	}
+}
+
 func TestSyncWithoutDeleteContinuesAfterInvalidFilename(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "\x01\xff.txt"), []byte("invalid"), 0600); err != nil {
@@ -198,5 +221,32 @@ func TestSyncMissingLocalPath(t *testing.T) {
 	}
 	if store.lists != 0 || store.heads != 0 || store.puts != 0 || len(store.batchSizes) != 0 {
 		t.Fatalf("unexpected storage requests: lists=%d heads=%d puts=%d batches=%v", store.lists, store.heads, store.puts, store.batchSizes)
+	}
+}
+
+func TestSyncConcurrentInvocations(t *testing.T) {
+	for _, name := range []string{"first", "second"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			store := &syncTestStore{objects: map[string]string{"prefix/old.txt": "remove"}}
+			for i := 0; i < 40; i++ {
+				file := fmt.Sprintf("%02d.txt", i)
+				if err := os.WriteFile(filepath.Join(dir, file), []byte("text"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				store.objects["prefix/"+file] = "text"
+			}
+			ctx, cfg := syncTestContext(t, store)
+			cfg.Workers = 5
+			value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: 1000, Delete: true}, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := value.(syncResult)
+			if result.FilesDeleted != 1 || result.FilesUploaded != 0 || len(store.objects) != 40 {
+				t.Fatalf("unexpected result: %+v, objects=%d", result, len(store.objects))
+			}
+		})
 	}
 }

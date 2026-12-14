@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sync"
 
 	"github.com/MagaluCloud/magalu/mgc/core"
 	"github.com/MagaluCloud/magalu/mgc/core/pipeline"
@@ -15,14 +16,9 @@ import (
 	"go.uber.org/zap"
 )
 
-var copyAllObjectsLogger *zap.SugaredLogger
-
-func copyAllLogger() *zap.SugaredLogger {
-	if copyAllObjectsLogger == nil {
-		copyAllObjectsLogger = logger().Named("copy")
-	}
-	return copyAllObjectsLogger
-}
+var copyAllLogger = sync.OnceValue(func() *zap.SugaredLogger {
+	return logger().Named("copy")
+})
 
 type CopyObjectParams struct {
 	Source       mgcSchemaPkg.URI `json:"src" jsonschema:"description=Path of the object in a bucket to be copied,example=bucket1/file.txt" mgc:"positional"`

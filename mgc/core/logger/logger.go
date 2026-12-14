@@ -2,17 +2,18 @@ package logger
 
 import (
 	"reflect"
+	"sync"
 
-	"github.com/MagaluCloud/magalu/mgc/core/utils"
 	"go.uber.org/zap"
 )
 
-var rootLogger *zap.SugaredLogger
+var (
+	rootLoggerMu sync.Mutex
+	rootLogger   *zap.SugaredLogger
+)
 
 func NewLazy[T any]() func() *zap.SugaredLogger {
-	return utils.NewLazyLoader(func() *zap.SugaredLogger {
-		return New[T]()
-	})
+	return sync.OnceValue(New[T])
 }
 
 func New[T any]() *zap.SugaredLogger {
@@ -20,6 +21,8 @@ func New[T any]() *zap.SugaredLogger {
 }
 
 func Root() *zap.SugaredLogger {
+	rootLoggerMu.Lock()
+	defer rootLoggerMu.Unlock()
 	if rootLogger == nil {
 		rootLogger = zap.Must(zap.NewProduction()).Sugar()
 	}
@@ -27,5 +30,7 @@ func Root() *zap.SugaredLogger {
 }
 
 func SetRoot(logger *zap.SugaredLogger) {
+	rootLoggerMu.Lock()
+	defer rootLoggerMu.Unlock()
 	rootLogger = logger
 }
