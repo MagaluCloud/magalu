@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	sy "sync"
@@ -64,14 +66,20 @@ var getSync = utils.NewLazyLoader[core.Executor](func() core.Executor {
 })
 
 type syncFile struct {
-	source      mgcSchemaPkg.URI
-	destination mgcSchemaPkg.URI
-	key         string
-
-	err error
+	source       mgcSchemaPkg.URI
+	destination  mgcSchemaPkg.URI
+	key          string
+	relativePath string
+	err          error
 }
 
 func sync(ctx context.Context, params syncParams, cfg common.Config) (result core.Value, err error) {
+	if params.Delete && strings.ContainsAny(params.Bucket.String(), "?#") {
+		return nil, core.UsageError{Err: fmt.Errorf("sync destination cannot contain unescaped '?' or '#' when using --delete")}
+	}
+	if params.Delete && strings.Contains(strings.ToLower(params.Bucket.String()), "%2f") {
+		return nil, core.UsageError{Err: fmt.Errorf("sync destination cannot contain encoded slashes when using --delete")}
+	}
 	if !strings.HasPrefix(string(params.Bucket), common.URIPrefix) {
 		logger().Debugw("Bucket path missing prefix, adding prefix")
 		params.Bucket = common.URIPrefix + params.Bucket
@@ -182,9 +190,10 @@ func prepareSyncFiles(basePath, destination mgcSchemaPkg.URI, paths []string) []
 		}
 		dst := destination.JoinPath(fixedPath)
 		files = append(files, syncFile{
-			source:      mgcSchemaPkg.URI(file),
-			destination: dst,
-			key:         dst.Path(),
+			source:       mgcSchemaPkg.URI(file),
+			destination:  dst,
+			key:          dst.Path(),
+			relativePath: strings.TrimPrefix(fixedPath, "/"),
 		})
 	}
 	return files
@@ -196,9 +205,21 @@ func planSyncDeletes(ctx context.Context, destination mgcSchemaPkg.URI, cfg comm
 		prefix += "/"
 	}
 	sort.SliceStable(files, func(i, j int) bool { return files[i].key < files[j].key })
-	for _, file := range files {
+	for i, file := range files {
 		if file.err != nil {
 			return nil, file.err
+		}
+		relativeKey, inPrefix := strings.CutPrefix(file.key, prefix)
+		if !inPrefix {
+			return nil, fmt.Errorf("local file %q maps to key %q outside destination prefix %q", file.source, file.key, prefix)
+		}
+		if i+1 < len(files) && files[i+1].key == file.key {
+			return nil, fmt.Errorf("local files %q and %q map to the same destination key %q", file.source, files[i+1].source, file.key)
+		}
+		// JoinPath can decode local names, and HEAD and PUT join the key into a URL again.
+		requestKey, err := url.PathUnescape(path.Clean(file.key))
+		if relativeKey != file.relativePath || err != nil || requestKey != file.key {
+			return nil, fmt.Errorf("local file %q maps to ambiguous destination key %q", file.source, file.key)
 		}
 	}
 

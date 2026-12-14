@@ -19,6 +19,7 @@ import (
 
 	"github.com/pterm/pterm"
 
+	"github.com/MagaluCloud/magalu/mgc/core"
 	"github.com/MagaluCloud/magalu/mgc/core/auth"
 	"github.com/MagaluCloud/magalu/mgc/core/config"
 	corehttp "github.com/MagaluCloud/magalu/mgc/core/http"
@@ -408,6 +409,71 @@ func TestSyncRejectsIncompleteOrUnsortedListings(t *testing.T) {
 
 func emptyTruncatedSyncPage(token string) string {
 	return "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>" + token + "</NextContinuationToken></ListBucketResult>"
+}
+
+func TestSyncRejectsAmbiguousDestinationsWithDelete(t *testing.T) {
+	for _, bucket := range []schema.URI{
+		"bucket/#backup/", "s3://bucket/?backup/", "bucket/prefix#", "bucket/prefix?",
+		"bucket/%2F", "bucket/%2f/", "bucket/%2Fkeep/", "s3://bucket/keep%2Fsub/",
+	} {
+		t.Run(bucket.String(), func(t *testing.T) {
+			store := &syncTestStore{objects: map[string]string{"outside.txt": "keep", "keep/sub/a.txt": "keep"}}
+			ctx, cfg := syncTestContext(t, store)
+			_, err := sync(ctx, syncParams{Local: schema.URI(t.TempDir()), Bucket: bucket, Delete: true}, cfg)
+			var usageErr core.UsageError
+			if !errors.As(err, &usageErr) || store.lists != 0 || len(store.deleted) != 0 {
+				t.Fatalf("expected rejection before LIST, err=%v lists=%d deleted=%v", err, store.lists, store.deleted)
+			}
+			if _, err := sync(ctx, syncParams{Local: schema.URI(t.TempDir()), Bucket: bucket}, cfg); err != nil {
+				t.Fatalf("without --delete: %v", err)
+			}
+		})
+	}
+}
+
+func TestSyncPreservesEscapedDestination(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ação 1.txt"), []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := &syncTestStore{objects: map[string]string{"#?/ação 1.txt": "new", "outside.txt": "keep"}}
+	ctx, cfg := syncTestContext(t, store)
+	_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/%23%3F/", BatchSize: 1000, Delete: true}, cfg)
+	if err != nil || store.heads != 1 || store.puts != 0 || len(store.deleted) != 0 {
+		t.Fatalf("err=%v HEAD=%d PUT=%d deleted=%v", err, store.heads, store.puts, store.deleted)
+	}
+}
+
+func TestSyncRejectsAmbiguousLocalKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, bucket, remote, wantError string
+		files                           []string
+	}{
+		{name: "key outside destination prefix", files: []string{"a.txt"}, bucket: "bucket/prefix//sub/", remote: "prefix//sub/a.txt", wantError: "outside destination prefix"},
+		{name: "key changes in HTTP request", files: []string{"a%2F..%2Fx.txt"}, bucket: "bucket/prefix/", remote: "prefix/x.txt", wantError: "ambiguous destination key"},
+		{name: "encoded filename at root", files: []string{"%61.txt"}, bucket: "bucket/", remote: "%61.txt", wantError: "ambiguous destination key"},
+		{name: "encoded slash", files: []string{"a%2Fb.txt"}, bucket: "bucket/prefix/", remote: "prefix/a%2Fb.txt", wantError: "ambiguous destination key"},
+		{name: "invalid escape", files: []string{"100%.txt"}, bucket: "bucket/", remote: "100%.txt", wantError: "ambiguous destination key"},
+		{name: "two files map to the same key", files: []string{"a.txt", "%61.txt"}, bucket: "bucket/prefix/", remote: "prefix/a.txt", wantError: "same destination key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, file := range tc.files {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte("text"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := &syncTestStore{objects: map[string]string{tc.remote: "text"}}
+			ctx, cfg := syncTestContext(t, store)
+			_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: schema.URI(tc.bucket), BatchSize: 1000, Delete: true}, cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("expected %s, got %v", tc.wantError, err)
+			}
+			if store.lists != 0 || store.heads != 0 || store.puts != 0 || len(store.deleted) != 0 {
+				t.Fatalf("unexpected requests: LIST=%d HEAD=%d PUT=%d DELETE objects=%d", store.lists, store.heads, store.puts, len(store.deleted))
+			}
+		})
+	}
 }
 
 func pagedSyncTestObjects() map[string]string {
