@@ -89,10 +89,6 @@ func createObjectCopyProcessor(cfg Config, params CopyAllObjectsParams, progress
 		copyAllLogger().Infow("Copying object", "uri", objURI)
 		err = CopySingleFile(ctx, cfg, objURI, params.Destination.JoinPath(dirEntry.Path()), params.StorageClass)
 		if err != nil {
-			return err, pipeline.ProcessAbort
-		}
-
-		if err != nil {
 			err = &ObjectError{Url: mgcSchemaPkg.URI(objURI), Err: err}
 			return err, pipeline.ProcessOutput
 		}
