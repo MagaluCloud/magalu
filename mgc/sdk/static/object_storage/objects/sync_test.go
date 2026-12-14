@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,7 +41,6 @@ type syncTestStore struct {
 	puts         int
 	deleted      []string
 	batchSizes   []int
-
 	omitFromList string
 	listErrorAt  int
 	laterPages   []string
@@ -124,7 +124,6 @@ func (s *syncTestStore) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-
 		s.batchSizes = append(s.batchSizes, len(request.Objects))
 		fmt.Fprint(w, "<DeleteResult>")
 		for _, object := range request.Objects {
@@ -188,7 +187,7 @@ func TestSyncPreservesLocalObjects(t *testing.T) {
 					}
 				}
 				ctx, cfg := syncTestContext(t, store)
-				value, err := sync(ctx, syncParams{Local: schema.URI(local), Bucket: schema.URI(destination), BatchSize: 1000, Delete: true}, cfg)
+				value, err := sync(ctx, syncParams{Local: schema.URI(local), Bucket: schema.URI(destination), Delete: true}, cfg)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -212,7 +211,7 @@ func TestSyncChecksHeadWhenListOmitsNewerObject(t *testing.T) {
 	const key = "prefix/a.txt"
 	store := &syncTestStore{objects: map[string]string{key: "new"}, omitFromList: key}
 	ctx, cfg := syncTestContext(t, store)
-	_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: 1000, Delete: true}, cfg)
+	_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", Delete: true}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +292,7 @@ func TestSyncAbortsOnInventoryFailure(t *testing.T) {
 				}
 				pterm.ActiveProgressBarPrinters = pterm.ActiveProgressBarPrinters[:before]
 			})
-			_, err := sync(ctx, syncParams{Local: schema.URI(t.TempDir()), Bucket: "bucket/prefix/", BatchSize: 1000, Delete: true}, cfg)
+			_, err := sync(ctx, syncParams{Local: schema.URI(t.TempDir()), Bucket: "bucket/prefix/", Delete: true}, cfg)
 			if err == nil {
 				t.Fatal("expected inventory failure")
 			}
@@ -301,6 +300,65 @@ func TestSyncAbortsOnInventoryFailure(t *testing.T) {
 				t.Fatal("progress bar was not started and stopped on inventory failure")
 			}
 		})
+	}
+}
+
+func TestSyncExecutorBatchSize(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		delete, zero bool
+	}{
+		{name: "omitted without delete"},
+		{name: "omitted with delete", delete: true},
+		{name: "explicit zero", delete: true, zero: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &syncTestStore{objects: pagedSyncTestObjects()}
+			ctx, _ := syncTestContext(t, store)
+			params := core.Parameters{"local": t.TempDir(), "bucket": "bucket/prefix/", "delete": tc.delete}
+			if tc.zero {
+				params["batch_size"] = 0
+			}
+			_, err := getSync().Execute(ctx, params, core.Configs{"workers": 1, "region": "br-se1"})
+			if tc.zero {
+				if err == nil || store.lists != 0 {
+					t.Fatalf("expected zero to fail before LIST, err=%v lists=%d", err, store.lists)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.delete && !slices.Equal(store.batchSizes, []int{1000, 1}) {
+				t.Fatalf("expected batches of 1000 and 1, got %v", store.batchSizes)
+			}
+		})
+	}
+}
+
+func TestSyncExecutorRequiresWorkersBeforeListing(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "new.txt"), []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := &syncTestStore{objects: map[string]string{"prefix/old.txt": "old"}}
+	ctx, _ := syncTestContext(t, store)
+	params := core.Parameters{"local": dir, "bucket": "bucket/prefix/", "delete": true}
+	_, err := getSync().Execute(ctx, params, core.Configs{"region": "br-se1", "chunkSize": 8})
+	var usageErr core.UsageError
+	if !errors.As(err, &usageErr) || !strings.Contains(err.Error(), "workers") || store.lists != 0 {
+		t.Fatalf("expected missing workers to fail before LIST, err=%v lists=%d", err, store.lists)
+	}
+}
+
+func TestSyncRejectsInvalidBatchBeforeRequests(t *testing.T) {
+	for _, batch := range []int{-1, 0, 1001} {
+		store := &syncTestStore{objects: map[string]string{}}
+		ctx, cfg := syncTestContext(t, store)
+		_, err := sync(ctx, syncParams{Local: schema.URI(t.TempDir()), Bucket: "bucket/", BatchSize: &batch, Delete: true}, cfg)
+		if err == nil || store.lists != 0 {
+			t.Fatalf("batch=%d error=%v list requests=%d", batch, err, store.lists)
+		}
 	}
 }
 
@@ -319,7 +377,7 @@ func TestSyncConcurrentInvocations(t *testing.T) {
 			}
 			ctx, cfg := syncTestContext(t, store)
 			cfg.Workers = 5
-			value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: 1000, Delete: true}, cfg)
+			value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", Delete: true}, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -342,7 +400,7 @@ func TestSyncDeletesAcrossPages(t *testing.T) {
 		}
 	}
 	ctx, cfg := syncTestContext(t, store)
-	value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: batch, Delete: true}, cfg)
+	value, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: &batch, Delete: true}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +454,7 @@ func TestSyncRejectsIncompleteOrUnsortedListings(t *testing.T) {
 				defer cancel()
 				store.cancelPage2 = cancel
 			}
-			_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: batch, Delete: true}, cfg)
+			_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/prefix/", BatchSize: &batch, Delete: true}, cfg)
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("expected %s, got %v", tc.wantError, err)
 			}
@@ -438,7 +496,7 @@ func TestSyncPreservesEscapedDestination(t *testing.T) {
 	}
 	store := &syncTestStore{objects: map[string]string{"#?/ação 1.txt": "new", "outside.txt": "keep"}}
 	ctx, cfg := syncTestContext(t, store)
-	_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/%23%3F/", BatchSize: 1000, Delete: true}, cfg)
+	_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: "bucket/%23%3F/", Delete: true}, cfg)
 	if err != nil || store.heads != 1 || store.puts != 0 || len(store.deleted) != 0 {
 		t.Fatalf("err=%v HEAD=%d PUT=%d deleted=%v", err, store.heads, store.puts, store.deleted)
 	}
@@ -465,7 +523,7 @@ func TestSyncRejectsAmbiguousLocalKeys(t *testing.T) {
 			}
 			store := &syncTestStore{objects: map[string]string{tc.remote: "text"}}
 			ctx, cfg := syncTestContext(t, store)
-			_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: schema.URI(tc.bucket), BatchSize: 1000, Delete: true}, cfg)
+			_, err := sync(ctx, syncParams{Local: schema.URI(dir), Bucket: schema.URI(tc.bucket), Delete: true}, cfg)
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("expected %s, got %v", tc.wantError, err)
 			}

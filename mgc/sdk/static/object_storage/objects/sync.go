@@ -37,7 +37,7 @@ type syncParams struct {
 	Local     mgcSchemaPkg.URI `json:"local" jsonschema:"description=Local path,example=./" mgc:"positional"`
 	Bucket    mgcSchemaPkg.URI `json:"bucket" jsonschema:"description=Bucket path,example=my-bucket/dir/" mgc:"positional"`
 	Delete    bool             `json:"delete,omitempty" jsonschema:"description=Deletes any item at the bucket not present on the local,default=false"`
-	BatchSize int              `json:"batch_size,omitempty" jsonschema:"description=Limit of items per batch to delete,default=1000,minimum=1,maximum=1000" example:"1000"`
+	BatchSize *int             `json:"batch_size,omitempty" jsonschema:"description=Limit of items per batch to delete,default=1000,minimum=1,maximum=1000,required" example:"1000"`
 }
 
 type syncResult struct {
@@ -74,6 +74,16 @@ type syncFile struct {
 }
 
 func sync(ctx context.Context, params syncParams, cfg common.Config) (result core.Value, err error) {
+	batchSize := common.MaxBatchSize
+	if params.BatchSize != nil {
+		batchSize = *params.BatchSize
+	}
+	if batchSize < common.MinBatchSize || batchSize > common.MaxBatchSize {
+		return nil, core.UsageError{Err: fmt.Errorf("invalid item limit per request BatchSize, must not be lower than %d and must not be higher than %d: %d", common.MinBatchSize, common.MaxBatchSize, batchSize)}
+	}
+	if cfg.Workers < 1 {
+		return nil, core.UsageError{Err: fmt.Errorf("workers must be at least 1, got %d", cfg.Workers)}
+	}
 	if params.Delete && strings.ContainsAny(params.Bucket.String(), "?#") {
 		return nil, core.UsageError{Err: fmt.Errorf("sync destination cannot contain unescaped '?' or '#' when using --delete")}
 	}
@@ -141,7 +151,7 @@ func sync(ctx context.Context, params syncParams, cfg common.Config) (result cor
 		delOb := common.DeleteObjectsParams{
 			Destination: params.Bucket,
 			ToDelete:    bucketObjectsToWalkDirEntry(ctx, deletedFiles),
-			BatchSize:   params.BatchSize,
+			BatchSize:   batchSize,
 		}
 		err = common.DeleteObjects(ctx, delOb, cfg)
 		if err != nil {
