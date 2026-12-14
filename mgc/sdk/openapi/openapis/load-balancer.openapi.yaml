@@ -2994,10 +2994,9 @@ components:
                 proxy_protocol:
                     type: boolean
                     title: Proxy Protocol
-                    description: When active the downstream connection is assumed
-                        to come from a proxy which places the original coordinates
-                        (IP, PORT) into a connection-string. Load Balancer then extracts
-                        these and uses them as the remote address.
+                    description: When enabled, the load balancer sends the PROXY protocol
+                        header to the backend targets, carrying the original client
+                        IP and port. Enable it only if the targets expect this header.
                     default: false
                 health_check_id:
                     anyOf:
@@ -3126,10 +3125,9 @@ components:
                 proxy_protocol:
                     type: boolean
                     title: Proxy Protocol
-                    description: When active the downstream connection is assumed
-                        to come from a proxy which places the original coordinates
-                        (IP, PORT) into a connection-string. Load Balancer then extracts
-                        these and uses them as the remote address.
+                    description: When enabled, the load balancer sends the PROXY protocol
+                        header to the backend targets, carrying the original client
+                        IP and port. Enable it only if the targets expect this header.
                     default: false
             type: object
             required:
@@ -3215,10 +3213,9 @@ components:
                 proxy_protocol:
                     type: boolean
                     title: Proxy Protocol
-                    description: When active the downstream connection is assumed
-                        to come from a proxy which places the original coordinates
-                        (IP, PORT) into a connection-string. Load Balancer then extracts
-                        these and uses them as the remote address.
+                    description: When enabled, the load balancer sends the PROXY protocol
+                        header to the backend targets, carrying the original client
+                        IP and port. Enable it only if the targets expect this header.
                     default: false
             type: object
             title: NetworkBackendUpdateRequest
