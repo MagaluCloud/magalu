@@ -2,7 +2,9 @@ package common
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -28,6 +30,7 @@ type ListObjectsParams struct {
 	Destination      mgcSchemaPkg.URI `json:"dst" jsonschema:"description=Path of the bucket to list objects from,example=bucket1" mgc:"positional"`
 	PaginationParams `json:",squash"` // nolint
 	Recursive        bool             `json:"recursive,omitempty" jsonschema:"description=List folders and subfolders,default=false"`
+	ValidatePages    bool             `json:"-"`
 }
 
 type PaginationParams struct {
@@ -212,6 +215,58 @@ func buildListRequestURL(cfg Config, bucketURI mgcSchemaPkg.URI) (*url.URL, erro
 	return u, nil
 }
 
+func decodeListPage(resp *http.Response, req *http.Request) (result listObjectsRequestResponse, err error) {
+	if err = ExtractErr(resp, req); err != nil {
+		return
+	}
+	defer resp.Body.Close()
+
+	decoder := xml.NewDecoder(resp.Body)
+	var page struct {
+		listObjectsRequestResponse
+		Truncated string `xml:"IsTruncated"`
+	}
+	found := false
+	for firstToken := true; ; firstToken = false {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return result, fmt.Errorf("error decoding ListBucketResult: %w", err)
+		}
+		switch part := token.(type) {
+		case xml.StartElement:
+			if !found && part.Name.Local == "ListBucketResult" {
+				if err := decoder.DecodeElement(&page, &part); err != nil {
+					return result, fmt.Errorf("error decoding ListBucketResult: %w", err)
+				}
+				found = true
+				continue
+			}
+		case xml.Comment, xml.ProcInst:
+			continue
+		case xml.CharData:
+			data := string(part)
+			if firstToken {
+				data = strings.TrimPrefix(data, "\uFEFF")
+			}
+			if strings.Trim(data, " \t\r\n") == "" {
+				continue
+			}
+		}
+		return result, fmt.Errorf("unexpected data outside ListBucketResult")
+	}
+	switch strings.Trim(page.Truncated, " \t\r\n") {
+	case "true", "1":
+		page.IsTruncated = true
+	case "false", "0":
+	default:
+		return result, fmt.Errorf("incomplete ListBucketResult: missing or invalid IsTruncated")
+	}
+	return page.listObjectsRequestResponse, nil
+}
+
 func ListGenerator(ctx context.Context, params ListObjectsParams, cfg Config, onNewPage func(objCount uint64)) (outputChan <-chan pipeline.WalkDirEntry) {
 	ch := make(chan pipeline.WalkDirEntry)
 	outputChan = ch
@@ -228,6 +283,13 @@ func ListGenerator(ctx context.Context, params ListObjectsParams, cfg Config, on
 
 		dst := params.Destination
 		page := params.PaginationParams
+		var emptyPageTokens map[string]struct{}
+		reportError := func(err error) {
+			select {
+			case <-ctx.Done():
+			case ch <- pipeline.NewSimpleWalkDirEntry[*BucketContent](dst.Path(), nil, err):
+			}
+		}
 		var requestedItems int
 	MainLoop:
 		for {
@@ -236,24 +298,44 @@ func ListGenerator(ctx context.Context, params ListObjectsParams, cfg Config, on
 			req, err := newListRequest(ctx, cfg, dst, page, params.Recursive)
 			if err != nil {
 				logger.Warnw("failed to create request", "err", err)
+				reportError(err)
 				return
 			}
 
 			resp, err := SendRequest(ctx, req, cfg)
 			if err != nil {
 				logger.Warnw("failed to send request", "err", err)
+				reportError(err)
 				return
 			}
 
 			var result listObjectsRequestResponse
-			result, err = UnwrapResponse[listObjectsRequestResponse](resp, req)
+			if params.ValidatePages {
+				result, err = decodeListPage(resp, req)
+			} else {
+				result, err = UnwrapResponse[listObjectsRequestResponse](resp, req)
+				resp.Body.Close()
+			}
+			if err == nil && params.ValidatePages {
+				switch {
+				case result.IsTruncated && (result.NextContinuationToken == "" || result.NextContinuationToken == page.ContinuationToken):
+					err = fmt.Errorf("truncated bucket listing did not return a new continuation token")
+				case result.IsTruncated && len(result.Contents) == 0 && len(result.CommonPrefixes) == 0:
+					if _, repeated := emptyPageTokens[result.NextContinuationToken]; repeated {
+						err = fmt.Errorf("truncated bucket listing repeated a continuation token on an empty page")
+					} else {
+						if emptyPageTokens == nil {
+							emptyPageTokens = make(map[string]struct{})
+						}
+						emptyPageTokens[result.NextContinuationToken] = struct{}{}
+					}
+				default:
+					emptyPageTokens = nil
+				}
+			}
 			if err != nil {
 				logger.Warnw("list request failed", "err", err, "req", (*mgcHttpPkg.LogRequest)(req))
-				select {
-				case <-ctx.Done():
-					logger.Debugw("context.Done()", "err", err)
-				case ch <- pipeline.NewSimpleWalkDirEntry[*BucketContent](dst.Path(), nil, err):
-				}
+				reportError(err)
 				return
 			}
 

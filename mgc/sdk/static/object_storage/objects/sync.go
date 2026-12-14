@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"sort"
 	"strings"
 	sy "sync"
 	"time"
@@ -189,28 +191,61 @@ func prepareSyncFiles(basePath, destination mgcSchemaPkg.URI, paths []string) []
 }
 
 func planSyncDeletes(ctx context.Context, destination mgcSchemaPkg.URI, cfg common.Config, files []syncFile) ([]string, error) {
-	bucketFiles := make(map[string]bool)
-	for entry := range common.ListGenerator(ctx, common.ListObjectsParams{
-		Destination:      destination,
-		Recursive:        true,
-		PaginationParams: common.PaginationParams{MaxItems: common.MaxBatchSize},
-	}, cfg, nil) {
-		if err := entry.Err(); err != nil {
-			return nil, err
-		}
-		bucketFiles[entry.Path()] = true
+	prefix := destination.Path()
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
 	}
+	sort.SliceStable(files, func(i, j int) bool { return files[i].key < files[j].key })
 	for _, file := range files {
 		if file.err != nil {
 			return nil, file.err
 		}
-		delete(bucketFiles, file.key)
 	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	dirBucketFiles := common.ListGenerator(ctx, common.ListObjectsParams{
+		Destination:   destination,
+		Recursive:     true,
+		ValidatePages: true,
+		PaginationParams: common.PaginationParams{
+			MaxItems: math.MaxInt,
+		},
+	}, cfg, nil)
+
 	var deletedFiles []string
-	for key := range bucketFiles {
-		deletedFiles = append(deletedFiles, key)
+	var previousKey string
+	nextLocal := 0
+	for entry := range dirBucketFiles {
+		if err := entry.Err(); err != nil {
+			return nil, err
+		}
+		object, ok := entry.DirEntry().(*common.BucketContent)
+		if !ok {
+			return nil, fmt.Errorf("expected an object in recursive bucket listing, got %q", entry.Path())
+		}
+		key := object.Key
+		if !strings.HasPrefix(key, prefix) {
+			return nil, fmt.Errorf("bucket listing returned key %q outside destination prefix %q", key, prefix)
+		}
+		if key <= previousKey {
+			return nil, fmt.Errorf("bucket listing is not strictly sorted: %q after %q", key, previousKey)
+		}
+		previousKey = key
+
+		for nextLocal < len(files) && files[nextLocal].key < key {
+			nextLocal++
+		}
+		if nextLocal == len(files) || files[nextLocal].key != key {
+			deletedFiles = append(deletedFiles, key)
+			continue
+		}
+		nextLocal++
 	}
-	return deletedFiles, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return deletedFiles, nil
 }
 
 func getFileStats(ctx context.Context, destination mgcSchemaPkg.URI, cfg common.Config) (fileSyncStats, error) {
@@ -339,6 +374,7 @@ func processSyncFile(ctx context.Context, cfg common.Config, file syncFile) (boo
 		return false, err
 	}
 
+	// LIST may temporarily omit an existing object.
 	fileStats, err := getFileStats(ctx, file.destination, cfg)
 	if err != nil {
 		logger().Debugw("error getting file stats", "error", err)
