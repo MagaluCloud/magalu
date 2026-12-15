@@ -20,6 +20,7 @@ mgc load-balancer network-backends replace [load-balancer-id] [backend-id] [flag
 -h, --help                                       help for replace
     --load-balancer-id uuid                      load_balancer_id: ID of the attached Load Balancer (required)
     --panic-threshold number                     Panic Threshold: Minimum percentage of failed upstreams that load balancer will consider to give an alert (range: 0 - 100)
+    --proxy-protocol                             When enabled, the load balancer sends the PROXY protocol header to the backend targets, carrying the original client IP and port. Enable it only if the targets expect this header.
 ```
 
 ## Global Flags:
