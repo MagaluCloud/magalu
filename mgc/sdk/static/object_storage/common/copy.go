@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sync"
 
 	"github.com/MagaluCloud/magalu/mgc/core"
 	"github.com/MagaluCloud/magalu/mgc/core/pipeline"
@@ -15,14 +16,9 @@ import (
 	"go.uber.org/zap"
 )
 
-var copyAllObjectsLogger *zap.SugaredLogger
-
-func copyAllLogger() *zap.SugaredLogger {
-	if copyAllObjectsLogger == nil {
-		copyAllObjectsLogger = logger().Named("copy")
-	}
-	return copyAllObjectsLogger
-}
+var copyAllLogger = sync.OnceValue(func() *zap.SugaredLogger {
+	return logger().Named("copy")
+})
 
 type CopyObjectParams struct {
 	Source       mgcSchemaPkg.URI `json:"src" jsonschema:"description=Path of the object in a bucket to be copied,example=bucket1/file.txt" mgc:"positional"`
@@ -92,10 +88,6 @@ func createObjectCopyProcessor(cfg Config, params CopyAllObjectsParams, progress
 
 		copyAllLogger().Infow("Copying object", "uri", objURI)
 		err = CopySingleFile(ctx, cfg, objURI, params.Destination.JoinPath(dirEntry.Path()), params.StorageClass)
-		if err != nil {
-			return err, pipeline.ProcessAbort
-		}
-
 		if err != nil {
 			err = &ObjectError{Url: mgcSchemaPkg.URI(objURI), Err: err}
 			return err, pipeline.ProcessOutput

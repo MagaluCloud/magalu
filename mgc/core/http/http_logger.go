@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 
 	mgcLoggerPkg "github.com/MagaluCloud/magalu/mgc/core/logger"
 	"go.uber.org/zap"
@@ -33,36 +34,28 @@ type payloadLoggerFn func(
 	logger *zap.SugaredLogger,
 ) io.ReadCloser
 
-var payloadLogger *payloadLoggerFn
-
-func getPayloadLogger() payloadLoggerFn {
-	if payloadLogger == nil {
-		payloadLogger = new(payloadLoggerFn)
-		value := os.Getenv(logPayloadEnvVar)
-		switch strings.ToLower(value) {
-		case "0":
-			break
-
-		case "1", "progressive":
-			*payloadLogger = func(parent io.Reader, message string, logger *zap.SugaredLogger) io.ReadCloser {
-				return mgcLoggerPkg.NewProgressiveLoggerReader(parent, func(readData mgcLoggerPkg.LogReadData) {
-					logger.Infow(message, "body", readData)
-				})
-			}
-
-		case "", "2", "final":
-			*payloadLogger = func(parent io.Reader, message string, logger *zap.SugaredLogger) io.ReadCloser {
-				return mgcLoggerPkg.NewFinalLoggerReader(parent, func(readData mgcLoggerPkg.LogReadData) {
-					logger.Infow(message, "body", readData)
-				})
-			}
-
-		default:
-			logger().Warnw(logPayloadEnvVar+": unknown value", "value", value)
+var getPayloadLogger = sync.OnceValue(func() payloadLoggerFn {
+	value := os.Getenv(logPayloadEnvVar)
+	switch strings.ToLower(value) {
+	case "0":
+		return nil
+	case "1", "progressive":
+		return func(parent io.Reader, message string, logger *zap.SugaredLogger) io.ReadCloser {
+			return mgcLoggerPkg.NewProgressiveLoggerReader(parent, func(readData mgcLoggerPkg.LogReadData) {
+				logger.Infow(message, "body", readData)
+			})
 		}
+	case "", "2", "final":
+		return func(parent io.Reader, message string, logger *zap.SugaredLogger) io.ReadCloser {
+			return mgcLoggerPkg.NewFinalLoggerReader(parent, func(readData mgcLoggerPkg.LogReadData) {
+				logger.Infow(message, "body", readData)
+			})
+		}
+	default:
+		logger().Warnw(logPayloadEnvVar+": unknown value", "value", value)
+		return nil
 	}
-	return *payloadLogger
-}
+})
 
 func (t *ClientLogger) RoundTrip(req *http.Request) (*http.Response, error) {
 	log := logger().With("method", req.Method, "url", req.URL, "protocol", req.Proto)

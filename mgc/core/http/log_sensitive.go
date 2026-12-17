@@ -4,21 +4,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 )
 
 type LogSensitive string
 
 const logSensitiveEnvVar = "MGC_LOG_SENSITIVE"
 
-var shouldLogSensitiveStatus *bool
-
-func shouldLogSensitive() bool {
-	if shouldLogSensitiveStatus == nil {
-		b := os.Getenv(logSensitiveEnvVar) == "1"
-		shouldLogSensitiveStatus = &b
-	}
-	return *shouldLogSensitiveStatus
-}
+var shouldLogSensitive = sync.OnceValue(func() bool {
+	return os.Getenv(logSensitiveEnvVar) == "1"
+})
 
 func (s LogSensitive) MarshalJSON() ([]byte, error) {
 	var text string
