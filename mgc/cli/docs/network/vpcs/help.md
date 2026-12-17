@@ -16,6 +16,7 @@ mgc network vpcs [command]
 create      Create a new Virtual Private Cloud (VPC)
 delete      Delete VPC
 get         VPC Details
+ipv6        Enable or disable IPv6 on a Virtual Private Cloud (VPC)
 list        List VPC
 peerings    peerings
 ports       ports
