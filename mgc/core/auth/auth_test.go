@@ -3,11 +3,14 @@ package auth
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/MagaluCloud/magalu/mgc/core/config"
 	mgcHttpPkg "github.com/MagaluCloud/magalu/mgc/core/http"
@@ -251,7 +254,15 @@ func newAuth(name string, envAccessToken string, expectedConfig *ConfigResult, p
 	}
 }
 
+func skipRetrySleep(t *testing.T) {
+	t.Helper()
+	orig := retrySleep
+	retrySleep = func(time.Duration) {}
+	t.Cleanup(func() { retrySleep = orig })
+}
+
 func TestAuthManager(t *testing.T) {
+	skipRetrySleep(t)
 	tests := []testCaseAuth{
 
 		setTokens("Valid token", nil, "access-token", "refresh-token", mockTransport{},
@@ -1081,5 +1092,104 @@ secret_access_key: ""
 			}
 
 		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func newTestAuth(t *testing.T, transport http.RoundTripper, accessToken string) *Auth {
+	t.Helper()
+	skipRetrySleep(t)
+	m, fs := profile_manager.NewInMemoryProfileManager()
+	cfg := config.New(m)
+	if err := cfg.Set("env", "temp"); err != nil {
+		t.Fatalf("could not set env: %v", err)
+	}
+	authYaml := fmt.Sprintf("access_token: %q\nrefresh_token: refresh-token\n", accessToken)
+	provided := utils.AutoMkdirAll([]utils.TestFsEntry{
+		{Path: "/default/auth.yaml", Mode: utils.FILE_PERMISSION, Data: []byte(authYaml)},
+	})
+	if err := utils.PrepareFs(fs, provided); err != nil {
+		t.Fatalf("could not prepare provided FS: %v", err)
+	}
+	t.Setenv("MGC_ACCESS_TOKEN", "")
+	return New(dummyConfigMap, &http.Client{Transport: transport}, m, cfg)
+}
+
+func jsonResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    &http.Request{Header: http.Header{}},
+	}
+}
+
+func TestDoRefreshAccessTokenInvalidGrant(t *testing.T) {
+	auth := newTestAuth(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		resp := jsonResponse(http.StatusBadRequest, `{"error":"invalid_grant","error_description":"expired"}`)
+		resp.Header.Set("X-Request-Id", "req-123")
+		return resp, nil
+	}), "access-token")
+
+	_, err := auth.doRefreshAccessToken(context.Background())
+	want := "\n Status: 400 Bad Request\n Request ID: req-123\n\nsession expired or revoked, run 'mgc auth login' to sign in again"
+	if err == nil || err.Error() != want {
+		t.Fatalf("expected %q, got: %v", want, err)
+	}
+	var sessionErr *SessionExpiredError
+	if !errors.As(err, &sessionErr) {
+		t.Fatalf("expected a SessionExpiredError, got: %T", err)
+	}
+	var httpErr *mgcHttpPkg.IdentifiableHttpError
+	if !errors.As(err, &httpErr) || httpErr.Code != http.StatusBadRequest {
+		t.Fatalf("expected the HTTP error to be wrapped, got: %v", err)
+	}
+}
+
+func TestDoRefreshAccessTokenOtherBadRequest(t *testing.T) {
+	auth := newTestAuth(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusBadRequest, `{"error":"invalid_request"}`), nil
+	}), "access-token")
+
+	_, err := auth.doRefreshAccessToken(context.Background())
+	if err == nil || strings.Contains(err.Error(), "mgc auth login") {
+		t.Fatalf("expected the raw HTTP error, got: %v", err)
+	}
+}
+
+func TestDoRefreshAccessTokenRetrySendsBody(t *testing.T) {
+	var bodies []string
+	auth := newTestAuth(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		if len(bodies) == 1 {
+			return nil, fmt.Errorf("connection reset")
+		}
+		return jsonResponse(http.StatusOK, `{"access_token":"ac-token","refresh_token":"rf-token"}`), nil
+	}), "access-token")
+
+	tk, err := auth.doRefreshAccessToken(context.Background())
+	if err != nil || tk != "ac-token" {
+		t.Fatalf("expected refresh to succeed on retry, got tk=%q err=%v", tk, err)
+	}
+	if len(bodies) != 2 || bodies[0] != bodies[1] || !strings.Contains(bodies[1], "refresh_token=refresh-token") {
+		t.Fatalf("expected the retry to resend the same form, got: %q", bodies)
+	}
+}
+
+func TestAccessTokenRefreshesUnparseableToken(t *testing.T) {
+	auth := newTestAuth(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, `{"access_token":"ac-token","refresh_token":"rf-token"}`), nil
+	}), "not-a-jwt")
+
+	tk, err := auth.AccessToken(context.Background())
+	if err != nil || tk != "ac-token" {
+		t.Fatalf("expected a refreshed token, got tk=%q err=%v", tk, err)
 	}
 }

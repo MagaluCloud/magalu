@@ -29,6 +29,8 @@ const (
 	authFilename    = "auth.yaml"
 )
 
+var retrySleep = time.Sleep
+
 type SecurityMethod int
 
 const (
@@ -189,6 +191,25 @@ func (e FailedRefreshAccessToken) Error() string {
 	return e.Message
 }
 
+// SessionExpiredError means the auth server rejected the refresh token, so only
+// a new login recovers. It renders like any HTTP error, but the server's generic
+// payload is replaced by that instruction; the original stays in Cause.
+type SessionExpiredError struct {
+	Cause *mgcHttpPkg.IdentifiableHttpError
+}
+
+func (e *SessionExpiredError) Error() string {
+	httpErr := *e.Cause.HttpError
+	httpErr.Payload = []byte("session expired or revoked, run 'mgc auth login' to sign in again")
+	display := *e.Cause
+	display.HttpError = &httpErr
+	return display.Error()
+}
+
+func (e *SessionExpiredError) Unwrap() error {
+	return e.Cause
+}
+
 var authKey contextKey = "github.com/MagaluCloud/magalu/mgc/core/Authentication"
 
 func NewContext(parentCtx context.Context, auth *Auth) context.Context {
@@ -240,22 +261,12 @@ It will either fail with error or return a valid non-empty access token
 */
 func (o *Auth) AccessToken(ctx context.Context) (string, error) {
 	if o.accessToken == "" {
-		if _, err := o.RefreshAccessToken(ctx); err != nil {
-			return "", err
-		}
+		return o.RefreshAccessToken(ctx)
 	}
 
 	claims, err := o.currentAccessTokenClaims()
-	if err != nil {
-		if _, err := o.RefreshAccessToken(ctx); err != nil {
-			return "", err
-		}
-	}
-
-	if time.Now().After(claims.ExpiresAt.Time) {
-		if _, err := o.RefreshAccessToken(ctx); err != nil {
-			return "", err
-		}
+	if err != nil || time.Now().After(claims.ExpiresAt.Time) {
+		return o.RefreshAccessToken(ctx)
 	}
 
 	return o.accessToken, nil
@@ -597,24 +608,34 @@ func (o *Auth) RefreshAccessToken(ctx context.Context) (string, error) {
 
 func (o *Auth) doRefreshAccessToken(ctx context.Context) (string, error) {
 	var err error
+	var r *http.Request
 	var resp *http.Response
 
-	r, err := o.newRefreshAccessTokenRequest(ctx)
-	if err != nil {
-		return "", err
-	}
-
 	for i := 0; i < maxRetryCount; i++ {
+		// Each attempt consumes the request body, so the request can't be reused.
+		r, err = o.newRefreshAccessTokenRequest(ctx)
+		if err != nil {
+			return "", err
+		}
+
 		resp, err = o.httpClient.Do(r)
 		if err != nil {
-			wait := mgcHttpPkg.DefaultBackoff(minRetryWait, maxRetryCount, i, resp)
+			if i == maxRetryCount-1 {
+				break
+			}
+			wait := mgcHttpPkg.DefaultBackoff(minRetryWait, maxRetryWait, i, resp)
 			fmt.Printf("Refresh access token failed, retrying in %s\n", wait)
-			time.Sleep(wait)
+			retrySleep(wait)
 			continue
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			return "", mgcHttpPkg.NewHttpErrorFromResponse(resp, r)
+			httpErr := mgcHttpPkg.NewHttpErrorFromResponse(resp, r)
+			if isInvalidGrant(httpErr.HttpError) {
+				logger().Debugw("refresh token rejected", "error", httpErr)
+				return "", &SessionExpiredError{Cause: httpErr}
+			}
+			return "", httpErr
 		}
 
 		var result LoginResult
@@ -648,6 +669,15 @@ func (o *Auth) newRefreshAccessTokenRequest(ctx context.Context) (*http.Request,
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	return r, err
+}
+
+// invalid_grant (RFC 6749, section 5.2) means the server no longer accepts the
+// refresh token; only a new login recovers from it.
+func isInvalidGrant(e *mgcHttpPkg.HttpError) bool {
+	var body struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal(e.Payload, &body) == nil && body.Error == "invalid_grant"
 }
 
 func (o *Auth) readConfigFile() (*ConfigResult, error) {
