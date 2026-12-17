@@ -17,6 +17,7 @@ attach      Attach Security Group
 delete      Delete Port
 detach      Detach Security Group
 get         Port Details
+ipv6        Enable or disable IPv6 on a Port
 list        Details of a Port list
 update      Update a Port
 ```

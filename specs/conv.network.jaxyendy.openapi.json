@@ -428,6 +428,78 @@
                 }
             }
         },
+        "/v0/ports/{port_id}/ipv6": {
+            "patch": {
+                "tags": [
+                    "ports"
+                ],
+                "summary": "Enable or disable IPv6 on a Port",
+                "description": "Enable or disable IPv6 connectivity on a Port from the provided tenant_id.",
+                "operationId": "update_port_ipv6_v0_ports__port_id__ipv6_patch",
+                "security": [
+                    {
+                        "OAuth2": [
+                            "network.write"
+                        ]
+                    }
+                ],
+                "parameters": [
+                    {
+                        "name": "port_id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {
+                            "type": "string",
+                            "title": "port_id",
+                            "description": "ID of the Port"
+                        },
+                        "description": "ID of the Port"
+                    },
+                    {
+                        "name": "x-tenant-id",
+                        "in": "header",
+                        "required": true,
+                        "schema": {
+                            "type": "string",
+                            "title": "X-Tenant-Id",
+                            "description": "Tenant id of the project"
+                        },
+                        "description": "Tenant id of the project"
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/PortPatchIpv6Request"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "204": {
+                        "description": "Successful Response"
+                    },
+                    "422": {
+                        "description": "Validation Error",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                }
+                            }
+                        }
+                    }
+                },
+                "x-viveiro": true,
+                "x-mgc-hidden": false,
+                "x-permission": {
+                    "permission-name": "net_port_ipv6_update",
+                    "product-name": "network"
+                }
+            }
+        },
         "/v0/public_ips": {
             "get": {
                 "tags": [
@@ -4828,6 +4900,123 @@
                     "product-name": "network"
                 }
             }
+        },
+        "/v1/vpcs/{id}/ipv6": {
+            "patch": {
+                "tags": [
+                    "vpcs"
+                ],
+                "summary": "Enable or disable IPv6 on a Virtual Private Cloud (VPC)",
+                "description": "Enable or disable IPv6 on a Virtual Private Cloud (VPC).",
+                "operationId": "v1_patch_vpc_ipv6_v1_vpcs__id__ipv6_patch",
+                "security": [
+                    {
+                        "OAuth2": [
+                            "network.write"
+                        ]
+                    }
+                ],
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {
+                            "type": "string",
+                            "title": "Id"
+                        }
+                    },
+                    {
+                        "name": "x-tenant-id",
+                        "in": "header",
+                        "required": true,
+                        "schema": {
+                            "type": "string",
+                            "title": "X-Tenant-Id",
+                            "description": "Tenant id of the project"
+                        },
+                        "description": "Tenant id of the project"
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/VpcPatchIpv6Payload"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "202": {
+                        "description": "Accepted",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/VpcPatchIpv6Response"
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/StatusCode400BadRequest"
+                                }
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/StatusCode409Conflict"
+                                }
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Exception",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/StatusCode500InternalServerError"
+                                }
+                            }
+                        }
+                    },
+                    "504": {
+                        "description": "Gateway Timeout",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/StatusCode504GatewayTimeout"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "Validation Error",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                }
+                            }
+                        }
+                    }
+                },
+                "x-viveiro": true,
+                "x-mgc-hidden": false,
+                "x-permission": {
+                    "permission-name": "net_vpc_ipv6_update",
+                    "product-name": "network"
+                }
+            }
         }
     },
     "components": {
@@ -6323,6 +6512,12 @@
                         ],
                         "title": "Security Groups Id",
                         "default": []
+                    },
+                    "enable_ipv6": {
+                        "type": "boolean",
+                        "title": "Enable Ipv6",
+                        "description": "Enable IPv6 for the port",
+                        "default": false
                     }
                 },
                 "title": "PortCreateRequest",
@@ -6330,6 +6525,7 @@
                     "name"
                 ],
                 "example": {
+                    "enable_ipv6": false,
                     "has_pip": true,
                     "has_sg": true,
                     "name": "port_name",
@@ -6356,6 +6552,32 @@
                 ],
                 "example": {
                     "id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                }
+            },
+            "PortPatchIpv6Request": {
+                "type": "object",
+                "properties": {
+                    "enable_ipv6": {
+                        "type": "boolean",
+                        "title": "Enable Ipv6",
+                        "description": "Activates (true) or deactivates (false) IPv6 connectivity on the port"
+                    },
+                    "subnet_id": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            }
+                        ],
+                        "title": "Subnet Id",
+                        "description": "Optional IPv6 subnet ID to attach to the port"
+                    }
+                },
+                "title": "PortPatchIpv6Request",
+                "required": [
+                    "enable_ipv6"
+                ],
+                "example": {
+                    "enable_ipv6": true
                 }
             },
             "PortPatchRequest": {
@@ -9491,6 +9713,12 @@
                         ],
                         "title": "Description",
                         "description": "Optional description for the VPC. Must not contain special characters, max 200 chars."
+                    },
+                    "enable_ipv6": {
+                        "type": "boolean",
+                        "title": "Enable Ipv6",
+                        "description": "Enable IPv6 for the VPC.",
+                        "default": false
                     }
                 },
                 "title": "VpcCreatePayload",
@@ -9499,7 +9727,57 @@
                 ],
                 "example": {
                     "description": "Description",
+                    "enable_ipv6": false,
                     "name": "vpc-name"
+                }
+            },
+            "VpcPatchIpv6Payload": {
+                "type": "object",
+                "properties": {
+                    "enable_ipv6": {
+                        "type": "boolean",
+                        "title": "Enable Ipv6",
+                        "description": "Enable or disable IPv6 for the VPC."
+                    }
+                },
+                "title": "VpcPatchIpv6Payload",
+                "required": [
+                    "enable_ipv6"
+                ],
+                "example": {
+                    "enable_ipv6": true
+                }
+            },
+            "VpcPatchIpv6Response": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "title": "Id"
+                    },
+                    "status": {
+                        "type": "string",
+                        "title": "VPCStatus",
+                        "enum": [
+                            "pending",
+                            "processing",
+                            "processing_interconnect",
+                            "processing_azdc_migration",
+                            "error_interconnect",
+                            "error_azdc_migration",
+                            "created",
+                            "error"
+                        ]
+                    }
+                },
+                "title": "VpcPatchIpv6Response",
+                "required": [
+                    "id",
+                    "status"
+                ],
+                "example": {
+                    "id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+                    "status": "processing"
                 }
             },
             "VpcResponse": {
@@ -9607,6 +9885,15 @@
                         ],
                         "title": "Is Default"
                     },
+                    "enable_ipv6": {
+                        "anyOf": [
+                            {
+                                "type": "boolean"
+                            }
+                        ],
+                        "title": "Enable Ipv6",
+                        "default": false
+                    },
                     "error": {
                         "anyOf": [
                             {
@@ -9637,6 +9924,7 @@
                 "example": {
                     "created_at": "2022-01-01 00:00:00",
                     "description": "DESCRIPTION",
+                    "enable_ipv6": false,
                     "error": "error",
                     "external_network": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
                     "id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
@@ -9767,6 +10055,15 @@
                                             ],
                                             "title": "Is Default"
                                         },
+                                        "enable_ipv6": {
+                                            "anyOf": [
+                                                {
+                                                    "type": "boolean"
+                                                }
+                                            ],
+                                            "title": "Enable Ipv6",
+                                            "default": false
+                                        },
                                         "error": {
                                             "anyOf": [
                                                 {
@@ -9797,6 +10094,7 @@
                                     "example": {
                                         "created_at": "2022-01-01 00:00:00",
                                         "description": "DESCRIPTION",
+                                        "enable_ipv6": false,
                                         "error": "error",
                                         "external_network": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
                                         "id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
